@@ -140,6 +140,102 @@ class SteamCatalogProviderTest {
     }
 
     @Test
+    fun usesCurrentHlsMovieStreamBeforeLegacyFormats() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                movieFixture(
+                    """
+                    {
+                      "name": "Synthetic trailer",
+                      "hls_h264": "$CURRENT_HLS_URL",
+                      "mp4": {"max": "$LEGACY_MP4_URL"},
+                      "webm": {"max": "$LEGACY_WEBM_URL"},
+                      "thumbnail": "$SYNTHETIC_POSTER_URL"
+                    }
+                    """.trimIndent(),
+                ),
+            ),
+        )
+
+        val metadata = requireNotNull(provider().fetch(TRUSTED_APP_ID, MetadataLocale("en-US", "US")))
+
+        assertEquals(CURRENT_HLS_URL, metadata.movies.single().streamUrl)
+        assertEquals(SYNTHETIC_POSTER_URL, metadata.movies.single().previewImageUrl)
+    }
+
+    @Test
+    fun fallsBackToLegacyMp4BeforeWebm() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                movieFixture(
+                    """
+                    {
+                      "name": "Synthetic trailer",
+                      "mp4": {"max": "$LEGACY_MP4_URL"},
+                      "webm": {"max": "$LEGACY_WEBM_URL"},
+                      "thumbnail": "$SYNTHETIC_POSTER_URL"
+                    }
+                    """.trimIndent(),
+                ),
+            ),
+        )
+
+        val metadata = requireNotNull(provider().fetch(TRUSTED_APP_ID, MetadataLocale("en-US", "US")))
+
+        assertEquals(LEGACY_MP4_URL, metadata.movies.single().streamUrl)
+    }
+
+    @Test
+    fun fallsBackToLegacyWebmWhenNoHlsOrMp4StreamExists() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                movieFixture(
+                    """
+                    {
+                      "name": "Synthetic trailer",
+                      "webm": {"max": "$LEGACY_WEBM_URL"},
+                      "thumbnail": "$SYNTHETIC_POSTER_URL"
+                    }
+                    """.trimIndent(),
+                ),
+            ),
+        )
+
+        val metadata = requireNotNull(provider().fetch(TRUSTED_APP_ID, MetadataLocale("en-US", "US")))
+
+        assertEquals(LEGACY_WEBM_URL, metadata.movies.single().streamUrl)
+    }
+
+    @Test
+    fun rejectsUntrustedHlsAndPosterWithoutLeakingSyntheticMovieContent() = runTest {
+        val syntheticTitle = "Synthetic title marker"
+        val syntheticStream = "https://untrusted.example/synthetic-private-stream.m3u8"
+        val syntheticPoster = "https://untrusted.example/synthetic-private-poster.jpg"
+        server.enqueue(
+            MockResponse().setBody(
+                movieFixture(
+                    """
+                    {
+                      "name": "Synthetic movie marker",
+                      "hls_h264": "$syntheticStream",
+                      "thumbnail": "$syntheticPoster"
+                    }
+                    """.trimIndent(),
+                    title = syntheticTitle,
+                ),
+            ),
+        )
+
+        val metadata = requireNotNull(provider().fetch(TRUSTED_APP_ID, MetadataLocale("en-US", "US")))
+
+        assertTrue(metadata.movies.isEmpty())
+        val output = logs.joinToString("\n")
+        assertFalse(output.contains(syntheticTitle))
+        assertFalse(output.contains(syntheticStream))
+        assertFalse(output.contains(syntheticPoster))
+    }
+
+    @Test
     fun malformedOptionalFieldsDoNotDiscardUsableMetadata() = runTest {
         server.enqueue(
             MockResponse().setBody(
@@ -225,6 +321,22 @@ class SteamCatalogProviderTest {
         javaClass.getResource("/steam/appdetails-success.json"),
     ).readText()
 
+    private fun movieFixture(
+        movie: String,
+        title: String = "Synthetic game",
+    ): String =
+        """
+        {
+          "$TRUSTED_APP_ID": {
+            "success": true,
+            "data": {
+              "name": "$title",
+              "movies": [$movie]
+            }
+          }
+        }
+        """.trimIndent()
+
     private fun assertInvalidLocale(block: () -> Unit) {
         try {
             block()
@@ -235,5 +347,9 @@ class SteamCatalogProviderTest {
 
     private companion object {
         const val TRUSTED_APP_ID = 424242
+        const val CURRENT_HLS_URL = "https://cdn.cloudflare.steamstatic.com/synthetic/current.m3u8"
+        const val LEGACY_MP4_URL = "https://cdn.cloudflare.steamstatic.com/synthetic/legacy.mp4"
+        const val LEGACY_WEBM_URL = "https://cdn.cloudflare.steamstatic.com/synthetic/legacy.webm"
+        const val SYNTHETIC_POSTER_URL = "https://shared.cloudflare.steamstatic.com/synthetic/poster.jpg"
     }
 }

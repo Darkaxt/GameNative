@@ -160,6 +160,9 @@ internal fun CanonicalGameDetailScreen(
                             compatibilityStatus = compatibilityStatus,
                             hltbStats = hltbStats,
                             onRetry = onRetry,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
                         )
                         CanonicalDetailTab.REVIEWS -> DetailPlaceholder(
                             text = stringResource(R.string.canonical_detail_reviews_placeholder),
@@ -300,85 +303,93 @@ private fun DetailOverview(
     compatibilityStatus: GameCompatibilityStatus?,
     hltbStats: HltbService.Stats?,
     onRetry: () -> Unit,
+    modifier: Modifier,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        when {
-            state == GameDetailState.Loading -> {
-                CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
-            }
-            metadata == null -> {
-                Text(stringResource(R.string.canonical_detail_unavailable))
-                Button(onClick = onRetry) {
-                    Text(stringResource(R.string.canonical_detail_retry))
+    BoxWithConstraints(modifier = modifier) {
+        val galleryAvailableWidth = (maxWidth - DETAIL_OVERVIEW_HORIZONTAL_PADDING * 2).coerceAtLeast(0.dp)
+        val galleryAvailableHeight = (maxHeight - DETAIL_OVERVIEW_VERTICAL_PADDING * 2).coerceAtLeast(0.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    horizontal = DETAIL_OVERVIEW_HORIZONTAL_PADDING,
+                    vertical = DETAIL_OVERVIEW_VERTICAL_PADDING,
+                ),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            when {
+                state == GameDetailState.Loading -> {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.CenterHorizontally))
                 }
-            }
-            else -> {
-                if (media.isNotEmpty() || !metadata.headerImageUrl.isNullOrBlank()) {
-                    SteamMediaGallery(
-                        media = media,
-                        fallbackImageUrl = metadata.headerImageUrl,
-                        contentDescription = title,
+                metadata == null -> {
+                    Text(stringResource(R.string.canonical_detail_unavailable))
+                    Button(onClick = onRetry) {
+                        Text(stringResource(R.string.canonical_detail_retry))
+                    }
+                }
+                else -> {
+                    if (media.isNotEmpty() || !metadata.headerImageUrl.isNullOrBlank()) {
+                        SteamMediaGallery(
+                            media = media,
+                            fallbackImageUrl = metadata.headerImageUrl,
+                            contentDescription = title,
+                            availableWidth = galleryAvailableWidth,
+                            availableHeight = galleryAvailableHeight,
+                            maxGalleryWidth = MEDIA_MAX_WIDTH,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        )
+                    }
+                    Column(
                         modifier = Modifier
+                            .widthIn(max = READING_MAX_WIDTH)
                             .fillMaxWidth()
-                            .widthIn(max = MEDIA_MAX_WIDTH)
                             .align(Alignment.CenterHorizontally),
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = READING_MAX_WIDTH)
-                        .align(Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    metadata.shortDescription?.let { description ->
-                        Text(
-                            text = description,
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                    }
-                    metadata.about?.let { about ->
-                        Text(
-                            text = stringResource(R.string.canonical_detail_about),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(text = about, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    if (metadata.features.isNotEmpty()) {
-                        Text(
-                            text = stringResource(R.string.canonical_detail_features),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            metadata.features.forEach { feature ->
-                                AssistChip(onClick = {}, label = { Text(feature.label) })
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        metadata.shortDescription?.let { description ->
+                            Text(
+                                text = description,
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                        }
+                        metadata.about?.let { about ->
+                            Text(
+                                text = stringResource(R.string.canonical_detail_about),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(text = about, style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (metadata.features.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.canonical_detail_features),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                metadata.features.forEach { feature ->
+                                    AssistChip(onClick = {}, label = { Text(feature.label) })
+                                }
                             }
                         }
-                    }
-                    compatibilityStatus?.let { status ->
-                        HorizontalDivider()
-                        Text(
-                            text = stringResource(status.labelResId()),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    hltbStats?.let { stats ->
-                        Text(
-                            text = stringResource(R.string.canonical_detail_hltb_main, stats.mainHours),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+                        compatibilityStatus?.let { status ->
+                            HorizontalDivider()
+                            Text(
+                                text = stringResource(status.labelResId()),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        hltbStats?.let { stats ->
+                            Text(
+                                text = stringResource(R.string.canonical_detail_hltb_main, stats.mainHours),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
                     }
                 }
             }
@@ -571,5 +582,7 @@ private fun GamePlatform.label(): String = when (this) {
 
 private val TABLET_BREAKPOINT = 840.dp
 private val DETAIL_MAX_WIDTH = 1180.dp
+private val DETAIL_OVERVIEW_HORIZONTAL_PADDING = 16.dp
+private val DETAIL_OVERVIEW_VERTICAL_PADDING = 16.dp
 private val MEDIA_MAX_WIDTH = 960.dp
 private val READING_MAX_WIDTH = 840.dp

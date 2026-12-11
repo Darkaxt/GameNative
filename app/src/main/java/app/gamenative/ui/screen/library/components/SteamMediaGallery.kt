@@ -8,12 +8,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.rememberPagerState
@@ -44,9 +44,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import app.gamenative.R
 import kotlinx.coroutines.launch
 
 @Composable
@@ -54,23 +57,42 @@ internal fun SteamMediaGallery(
     media: List<GameMediaItem>,
     fallbackImageUrl: String?,
     contentDescription: String,
+    availableWidth: Dp,
+    availableHeight: Dp,
+    maxGalleryWidth: Dp,
     modifier: Modifier = Modifier,
 ) {
     val safeMedia = remember(media) {
         media.filter { !it.videoUrl.isNullOrBlank() || !it.imageUrl.isNullOrBlank() }
+    }
+    val layout = remember(
+        safeMedia.size,
+        availableWidth,
+        availableHeight,
+        maxGalleryWidth,
+    ) {
+        steamMediaGalleryLayout(
+            availableWidth = availableWidth,
+            availableHeight = availableHeight,
+            maxGalleryWidth = maxGalleryWidth,
+            mediaCount = safeMedia.size,
+        )
     }
     val pagerState = rememberPagerState(pageCount = { safeMedia.size.coerceAtLeast(1) })
     val scope = rememberCoroutineScope()
     var fullscreenPage by remember { mutableStateOf<Int?>(null) }
 
     Column(
-        modifier = modifier.testTag("steam-media-gallery"),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier
+            .widthIn(max = layout.galleryWidth)
+            .fillMaxWidth()
+            .testTag("steam-media-gallery"),
+        verticalArrangement = Arrangement.spacedBy(STEAM_MEDIA_GALLERY_SPACING),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(16f / 9f)
+                .height(layout.viewportHeight)
                 .background(Color.Black, RoundedCornerShape(12.dp)),
         ) {
             GameMediaPager(
@@ -83,6 +105,42 @@ internal fun SteamMediaGallery(
                     .testTag("steam-media-gallery-viewport"),
                 loadingPolicy = GameMediaLoadingPolicy.STEAM_MEDIA,
             )
+            if (pagerState.currentPage > 0) {
+                IconButton(
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(8.dp)
+                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(8.dp))
+                        .testTag("steam-media-previous"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.NavigateBefore,
+                        contentDescription = stringResource(R.string.steam_media_previous),
+                        tint = Color.White,
+                    )
+                }
+            }
+            if (pagerState.currentPage < safeMedia.lastIndex) {
+                IconButton(
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(8.dp)
+                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(8.dp))
+                        .testTag("steam-media-next"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.NavigateNext,
+                        contentDescription = stringResource(R.string.steam_media_next),
+                        tint = Color.White,
+                    )
+                }
+            }
             val currentItem = safeMedia.getOrNull(pagerState.currentPage)
             if (currentItem != null && currentItem.videoUrl.isNullOrBlank()) {
                 IconButton(
@@ -95,18 +153,18 @@ internal fun SteamMediaGallery(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Fullscreen,
-                        contentDescription = "Open screenshot fullscreen",
+                        contentDescription = stringResource(R.string.steam_media_open_fullscreen),
                         tint = Color.White,
                     )
                 }
             }
         }
 
-        if (safeMedia.size > 1) {
+        if (layout.showThumbnailRail) {
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(76.dp)
+                    .height(STEAM_MEDIA_THUMBNAIL_RAIL_HEIGHT)
                     .testTag("steam-media-thumbnails"),
                 contentPadding = PaddingValues(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -141,7 +199,7 @@ internal fun SteamMediaGallery(
                             if (!item.videoUrl.isNullOrBlank()) {
                                 Icon(
                                     imageVector = Icons.Filled.PlayArrow,
-                                    contentDescription = "Play trailer",
+                                    contentDescription = stringResource(R.string.steam_media_play_trailer),
                                     tint = Color.White,
                                     modifier = Modifier
                                         .size(32.dp)
@@ -218,7 +276,11 @@ private fun SteamMediaFullscreenDialog(
                     .padding(16.dp)
                     .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(8.dp)),
             ) {
-                Icon(Icons.Filled.Close, contentDescription = "Close fullscreen", tint = Color.White)
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.steam_media_close_fullscreen),
+                    tint = Color.White,
+                )
             }
             if (page > 0) {
                 IconButton(
@@ -230,7 +292,7 @@ private fun SteamMediaFullscreenDialog(
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.NavigateBefore,
-                        contentDescription = "Previous screenshot",
+                        contentDescription = stringResource(R.string.steam_media_previous),
                         tint = Color.White,
                     )
                 }
@@ -245,7 +307,7 @@ private fun SteamMediaFullscreenDialog(
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.NavigateNext,
-                        contentDescription = "Next screenshot",
+                        contentDescription = stringResource(R.string.steam_media_next),
                         tint = Color.White,
                     )
                 }

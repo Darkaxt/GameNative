@@ -18,7 +18,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import app.gamenative.R
 import com.skydoves.landscapist.ImageOptions
 import com.skydoves.landscapist.coil.CoilImage
 
@@ -115,10 +117,15 @@ internal fun GameMediaPager(
                     .padding(8.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color.Black.copy(alpha = 0.5f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("steam-media-count"),
             ) {
                 Text(
-                    text = "${pagerState.currentPage + 1}/${safeMedia.size}",
+                    text = stringResource(
+                        R.string.steam_media_count,
+                        pagerState.currentPage + 1,
+                        safeMedia.size,
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
                 )

@@ -11,6 +11,7 @@ import app.gamenative.library.discovery.GameFacetRepository
 import app.gamenative.db.dao.CanonicalGameDao
 import app.gamenative.db.dao.GameDetailSnapshotDao
 import java.io.IOException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -19,6 +20,8 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -50,11 +53,36 @@ class GameMetadataRepositoryTest {
         assertEquals(canonicalId.value, stored.canonicalId)
         assertEquals("en-US", stored.locale)
         assertEquals("US", stored.country)
-        assertEquals("steam_appdetails_v1", stored.sourceRevision)
+        assertEquals("steam_appdetails_v2", stored.sourceRevision)
         assertTrue(stored.provenanceJson.contains("STEAM_APPDETAILS"))
         assertFalse(stored.payloadJson.contains(TRUSTED_APP_ID.toString()))
         assertEquals(listOf(MetadataFacet(1, "Action")), facetRepository.lastGenres)
         assertEquals(1, facetRepository.writeCount)
+    }
+
+    @Test
+    fun sourceRevisionInvalidatesFreshSnapshotsFromTheMovieLessParser() = runTest {
+        val snapshotDao = FakeSnapshotDao(
+            snapshot(
+                metadata("Synthetic cached title", NOW),
+                sourceRevision = "steam_appdetails_v1",
+            ),
+        )
+        val provider = FakeProvider(metadata("Synthetic refreshed title", NOW))
+        val repository = repository(
+            FakeCanonicalGameDao(canonical(TRUSTED_APP_ID)),
+            snapshotDao,
+            provider,
+        )
+
+        val states = mutableListOf<GameDetailState>()
+        val collection = launch { repository.observe(canonicalId()).collect(states::add) }
+        runCurrent()
+        collection.cancelAndJoin()
+
+        assertEquals(GameDetailState.Loading, states.first())
+        assertEquals("Synthetic refreshed title", (states.last() as GameDetailState.Content).metadata.title)
+        assertEquals(listOf(TRUSTED_APP_ID), provider.requestedIds)
     }
 
     @Test
@@ -238,7 +266,10 @@ class GameMetadataRepositoryTest {
             fetchedAtEpochMs = fetchedAt,
         )
 
-    private fun snapshot(metadata: CanonicalGameMetadata): GameDetailSnapshotEntity =
+    private fun snapshot(
+        metadata: CanonicalGameMetadata,
+        sourceRevision: String = "steam_appdetails_v2",
+    ): GameDetailSnapshotEntity =
         GameDetailSnapshotEntity(
             canonicalId = canonicalId().value,
             locale = "en-US",
@@ -251,7 +282,7 @@ class GameMetadataRepositoryTest {
                 ),
             ),
             fetchedAt = metadata.fetchedAtEpochMs,
-            sourceRevision = "steam_appdetails_v1",
+            sourceRevision = sourceRevision,
         )
 
     private fun decode(entity: GameDetailSnapshotEntity?): CanonicalGameMetadata =

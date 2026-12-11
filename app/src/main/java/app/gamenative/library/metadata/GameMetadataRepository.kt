@@ -49,6 +49,8 @@ interface GameMetadataRepository {
     }
 }
 
+internal const val STEAM_APPDETAILS_SOURCE_REVISION = "steam_appdetails_v2"
+
 @Singleton
 class RoomGameMetadataRepository @Inject constructor(
     private val canonicalGameDao: CanonicalGameDao,
@@ -137,7 +139,7 @@ class RoomGameMetadataRepository @Inject constructor(
                     payloadJson = JSON.encodeToString(metadata),
                     provenanceJson = JSON.encodeToString(metadata.provenance()),
                     fetchedAt = metadata.fetchedAtEpochMs,
-                    sourceRevision = SOURCE_REVISION,
+                    sourceRevision = STEAM_APPDETAILS_SOURCE_REVISION,
                 ),
             )
             MetadataRefreshResult.Refreshed
@@ -149,7 +151,7 @@ class RoomGameMetadataRepository @Inject constructor(
     }
 
     private fun GameDetailSnapshotEntity.decodeSnapshot(): CanonicalGameMetadata? {
-        if (sourceRevision != SOURCE_REVISION) return null
+        if (sourceRevision != STEAM_APPDETAILS_SOURCE_REVISION) return null
         return try {
             JSON.decodeFromString<GameMetadataProvenance>(provenanceJson)
             JSON.decodeFromString<CanonicalGameMetadata>(payloadJson)
@@ -191,7 +193,6 @@ class RoomGameMetadataRepository @Inject constructor(
     }
 
     private companion object {
-        const val SOURCE_REVISION = "steam_appdetails_v1"
         val JSON = Json {
             encodeDefaults = true
             ignoreUnknownKeys = true

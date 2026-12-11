@@ -1,5 +1,6 @@
 package app.gamenative.ui.screen.library
 
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -92,6 +93,51 @@ class CanonicalGameDetailScreenTest {
     }
 
     @Test
+    fun steamMetadataShowsExplicitPlayOverlayBeforeVideoStarts() {
+        composeRule.setContent {
+            PluviaTheme {
+                CanonicalGameDetailScreen(
+                    state = GameDetailState.Content(
+                        metadata = metadata().copy(
+                            headerImageUrl = "https://shared.akamai.steamstatic.com/synthetic/header.jpg",
+                            movies = listOf(
+                                GameMovie(
+                                    name = "Synthetic trailer",
+                                    previewImageUrl = "https://shared.akamai.steamstatic.com/synthetic/poster.jpg",
+                                    streamUrl = "https://video.akamai.steamstatic.com/synthetic/trailer.m3u8",
+                                ),
+                            ),
+                            screenshots = listOf(
+                                "https://shared.akamai.steamstatic.com/synthetic/screenshot.jpg",
+                            ),
+                        ),
+                        stale = false,
+                    ),
+                    fallbackTitle = "Canonical fallback",
+                    fallbackImageUrl = "",
+                    steamAppId = 123456,
+                    ownedSources = setOf(GameSource.STEAM),
+                    compatibilityStatus = null,
+                    hltbStats = null,
+                    isOffline = false,
+                    onBack = {},
+                    onCopies = {},
+                    onSourceDetails = {},
+                    onRetry = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("steam-media-gallery").assertIsDisplayed()
+        composeRule.onNodeWithTag("steam-media-play-overlay")
+            .assertIsDisplayed()
+            .assertHasClickAction()
+        composeRule.onNodeWithTag("steam-media-count").assertIsDisplayed()
+        composeRule.onNodeWithTag("steam-media-next").assertIsDisplayed().assertHasClickAction()
+        composeRule.onNodeWithTag("steam-media-video").assertDoesNotExist()
+    }
+
+    @Test
     fun steamMetadataUsesScopedImageAndVideoLoaders() {
         composeRule.setContent {
             PluviaTheme {
@@ -125,7 +171,9 @@ class CanonicalGameDetailScreenTest {
         }
 
         composeRule.onNodeWithTag("steam-media-gallery").assertIsDisplayed()
-        composeRule.onNodeWithTag("steam-media-video").assertIsDisplayed()
+        composeRule.onNodeWithTag("steam-media-video-container").assertIsDisplayed()
+        composeRule.onNodeWithTag("steam-media-play-overlay").assertIsDisplayed()
+        composeRule.onNodeWithTag("steam-media-video").assertDoesNotExist()
     }
 
     private fun metadata() = CanonicalGameMetadata(

@@ -11,6 +11,7 @@ import app.gamenative.library.metadata.CanonicalGameMetadata
 import app.gamenative.library.metadata.MetadataFacet
 import app.gamenative.library.metadata.MetadataLocale
 import app.gamenative.library.metadata.MetadataLocaleProvider
+import app.gamenative.library.metadata.STEAM_APPDETAILS_SOURCE_REVISION
 import app.gamenative.library.metadata.sanitizeSteamText
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -158,7 +159,6 @@ class RoomGameFacetRepository private constructor(
     }
 
     private companion object {
-        const val STEAM_APPDETAILS_SOURCE_REVISION = "steam_appdetails_v1"
         val JSON = Json { ignoreUnknownKeys = true }
         val STEAM_GENRE_LABELS = mapOf(
             1 to "Action",

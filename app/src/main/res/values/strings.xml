@@ -170,6 +170,14 @@
     <string name="canonical_detail_achievements">Achievements</string>
     <string name="canonical_detail_dlc">DLC</string>
     <string name="canonical_detail_hltb_main">Main story: %1$s hours</string>
+    <string name="steam_media_play_trailer">Play trailer</string>
+    <string name="steam_media_playback_failed">Video playback failed.</string>
+    <string name="steam_media_retry_playback">Retry playback</string>
+    <string name="steam_media_open_fullscreen">Open screenshot fullscreen</string>
+    <string name="steam_media_close_fullscreen">Close fullscreen</string>
+    <string name="steam_media_previous">Previous media</string>
+    <string name="steam_media_next">Next media</string>
+    <string name="steam_media_count">%1$d/%2$d</string>
     <string name="library_search_close">Close search</string>
     <string name="steam_collections_removed">A saved collection was removed in Steam and is no longer filtered.</string>
     <string name="steam_collections_title">Steam collections</string>

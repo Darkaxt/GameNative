@@ -172,6 +172,25 @@ class GameFacetRepositoryTest {
     }
 
     @Test
+    fun v2SnapshotSuppliesLocalizedSteamGenrePresentationLabel() {
+        val localizedMetadata = metadata(listOf(MetadataFacet(2, "Localized Strategy")))
+        val v2Snapshot = snapshot(
+            metadata = localizedMetadata,
+            sourceRevision = "steam_appdetails_v2",
+        )
+        val repository = RoomGameFacetRepository(
+            database = database,
+            facetDao = database.canonicalFacetDao(),
+            snapshotDao = database.gameDetailSnapshotDao(),
+        )
+
+        assertEquals(
+            listOf(GameFacet("steam:2", "Localized Strategy")),
+            repository.resolveGenres(setOf("steam:2"), listOf(v2Snapshot)),
+        )
+    }
+
+    @Test
     fun unrelatedSnapshotCannotSupplySteamGenrePresentationLabels() {
         val unrelatedMetadata = metadata(listOf(MetadataFacet(1, "Cross-store label")))
         val unrelatedSnapshot = snapshot(unrelatedMetadata).copy(sourceRevision = "other_provider_v1")
@@ -222,7 +241,10 @@ class GameFacetRepositoryTest {
         fetchedAtEpochMs = 10L,
     )
 
-    private fun snapshot(metadata: CanonicalGameMetadata) = GameDetailSnapshotEntity(
+    private fun snapshot(
+        metadata: CanonicalGameMetadata,
+        sourceRevision: String = "steam_appdetails_v2",
+    ) = GameDetailSnapshotEntity(
         canonicalId = CANONICAL_ID.value,
         locale = "en-US",
         country = "US",
@@ -231,7 +253,7 @@ class GameFacetRepositoryTest {
             GameMetadataProvenance(MetadataProvider.STEAM_APPDETAILS, setOf(MetadataField.TITLE, MetadataField.GENRES)),
         ),
         fetchedAt = metadata.fetchedAtEpochMs,
-        sourceRevision = "steam_appdetails_v1",
+        sourceRevision = sourceRevision,
     )
 
     private class ThrowingSnapshotDao : GameDetailSnapshotDao {

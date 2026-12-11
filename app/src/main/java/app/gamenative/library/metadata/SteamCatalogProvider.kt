@@ -144,10 +144,12 @@ class SteamCatalogProvider internal constructor(
         .orEmpty()
         .mapNotNull { element ->
             val movie = element.objectOrNull() ?: return@mapNotNull null
-            val streamUrl = sequenceOf("webm", "mp4")
-                .mapNotNull { format ->
-                    movie[format].objectOrNull()?.get("max").safeMediaUrl()
-                }
+            val streamUrl = sequenceOf(
+                movie["hls_h264"].safeMediaUrl(),
+                movie["mp4"].objectOrNull()?.get("max").safeMediaUrl(),
+                movie["webm"].objectOrNull()?.get("max").safeMediaUrl(),
+            )
+                .filterNotNull()
                 .firstOrNull()
                 ?: return@mapNotNull null
             GameMovie(
