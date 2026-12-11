@@ -16,6 +16,13 @@ object FeatureDiagnostics {
     private var focusedCapture: FocusedDiagnosticCapture? = null
     private val gameStates = linkedMapOf<String, DiagnosticEvent>()
     private const val MAX_GAME_STATES = 8_192
+    private const val MAX_ARTWORK_OBSERVATIONS = 512
+    private val artworkBaselineLock = Any()
+    private class ArtworkBaseline(val event: DiagnosticEvent, val observedAtMs: Long)
+    private val artworkObservations = linkedMapOf<Long, ArtworkBaseline>()
+    private val artworkSchedulers = linkedMapOf<Long, ArtworkBaseline>()
+    private var artworkBaselineLosses = 0
+    private var activeArtworkObservationCount = 0L
 
     @Synchronized
     fun initialize(context: Context) {
@@ -91,27 +98,60 @@ object FeatureDiagnostics {
         }
     }
 
-    // Shared scheduler progress must not fan out into the standard log or per-game retained state.
+    // Neither shared scheduler state nor causal lineage belongs in standard logs or game snapshots.
     internal fun recordArtworkScheduler(durationMs: Long, attributes: Map<DiagnosticAttribute, String>) {
-        val capture = focusedCapture ?: return
-        val state = capture.state()
-        if (!state.enabled || state.full) return
-        val outcome = when (attributes[DiagnosticAttribute.STAGE]) {
-            "FINISHED" -> DiagnosticOutcome.SUCCEEDED
-            "CANCELLED" -> DiagnosticOutcome.SKIPPED
-            "FAILED" -> DiagnosticOutcome.FAILED
-            else -> DiagnosticOutcome.STARTED
+        val event = DiagnosticRedactor.sanitizeArtworkScheduler(focusedEvent(durationMs, attributes)) ?: return
+        synchronized(artworkBaselineLock) {
+            val observation = event.attributes["observation_id"]?.toLongOrNull()
+            if (observation != null && observation in artworkObservations) {
+                if (event.attributes["stage"] == "RUNNING") {
+                    artworkSchedulers[observation] = ArtworkBaseline(event, monotonicMs())
+                } else {
+                    artworkSchedulers.remove(observation)
+                }
+            }
+            focusedCapture?.recordScheduler(event)
         }
-        capture.recordScheduler(DiagnosticEvent(
-            timestampEpochMs = System.currentTimeMillis(),
-            sessionId = sessionId,
-            area = DiagnosticArea.MATCHING,
-            name = DiagnosticEventName.GAME_RESOLUTION,
-            outcome = outcome,
-            durationMs = durationMs,
-            attributes = DiagnosticRedactor.sanitize(attributes),
-        ))
     }
+
+    internal fun recordArtworkCausal(durationMs: Long?, attributes: Map<DiagnosticAttribute, String>) {
+        val event = DiagnosticRedactor.sanitizeArtworkCausal(focusedEvent(durationMs, attributes)) ?: return
+        synchronized(artworkBaselineLock) {
+            val observation = requireNotNull(event.attributes["observation_id"]?.toLongOrNull())
+            if (event.attributes["causal_scope"] != "GAME") {
+                when (event.attributes["stage"]) {
+                    "OBSERVATION_STARTED" -> {
+                        if (observation !in artworkObservations) activeArtworkObservationCount++
+                        artworkObservations[observation] = ArtworkBaseline(event, monotonicMs())
+                        if (artworkObservations.size > MAX_ARTWORK_OBSERVATIONS) {
+                            val oldest = artworkObservations.keys.first()
+                            artworkObservations.remove(oldest)
+                            artworkSchedulers.remove(oldest)
+                            artworkBaselineLosses = (artworkBaselineLosses.toLong() + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                            focusedCapture?.markIncomplete()
+                        }
+                    }
+                    "OBSERVATION_ENDED" -> {
+                        artworkObservations.remove(observation)
+                        artworkSchedulers.remove(observation)
+                        activeArtworkObservationCount = (activeArtworkObservationCount - 1).coerceAtLeast(0L)
+                        if (activeArtworkObservationCount == 0L) artworkBaselineLosses = 0
+                    }
+                    else -> if (observation in artworkObservations) {
+                        artworkObservations[observation] = ArtworkBaseline(event, monotonicMs())
+                    }
+                }
+            }
+            focusedCapture?.record(event)
+        }
+    }
+
+    private fun focusedEvent(durationMs: Long?, attributes: Map<DiagnosticAttribute, String>) = DiagnosticEvent(
+        timestampEpochMs = System.currentTimeMillis(), sessionId = sessionId,
+        area = DiagnosticArea.MATCHING, name = DiagnosticEventName.GAME_RESOLUTION,
+        outcome = DiagnosticOutcome.STARTED, durationMs = durationMs,
+        attributes = DiagnosticRedactor.sanitize(attributes),
+    )
 
     // Per-original schedules use the ordinary focused title filter, but never the standard disk log.
     internal fun recordArtworkSchedule(attributes: Map<DiagnosticAttribute, String>) {
@@ -184,12 +224,36 @@ object FeatureDiagnostics {
     fun focusedCaptureState(): FocusedDiagnosticCaptureState = focusedCapture?.state()
         ?: FocusedDiagnosticCaptureState(available = false)
 
-    fun startFocusedCapture(title: String): Boolean = focusedCapture?.start(title) ?: false
+    fun startFocusedCapture(title: String): Boolean = synchronized(artworkBaselineLock) {
+        val capture = focusedCapture ?: return@synchronized false
+        if (!capture.start(title)) return@synchronized false
+        replayArtworkBaselines(capture)
+        true
+    }
+
+    // Caller holds artworkBaselineLock so new facts cannot overtake the capture cut.
+    private fun replayArtworkBaselines(capture: FocusedDiagnosticCapture) {
+        if (artworkBaselineLosses > 0) capture.markIncomplete(artworkBaselineLosses)
+        val now = monotonicMs()
+        val timestamp = System.currentTimeMillis()
+        fun baseline(value: ArtworkBaseline): DiagnosticEvent = value.event.copy(
+            timestampEpochMs = timestamp,
+            attributes = value.event.attributes + mapOf(
+                "stage" to "CAPTURE_BASELINE", "baseline_stage" to value.event.attributes.getValue("stage"),
+                "snapshot_age_ms" to (now - value.observedAtMs).coerceAtLeast(0L).toString(),
+            ),
+        )
+        // Only current identity-free facts are replayed; no historical starts or successful joins.
+        artworkObservations.values.forEach { capture.record(baseline(it)) }
+        artworkSchedulers.values.forEach { capture.recordScheduler(baseline(it), baseline = true) }
+    }
 
     fun stopFocusedCapture(): Boolean = focusedCapture?.stop() ?: false
 
     internal fun focusedCaptureReport(): FocusedDiagnosticCaptureReport = focusedCapture?.report()
         ?: FocusedDiagnosticCaptureReport(focusedCaptureState(), emptyList(), 8L * 1024L * 1024L)
+
+    private fun monotonicMs() = System.nanoTime() / 1_000_000L
 
     @Synchronized
     fun clear(): Boolean {
@@ -202,6 +266,12 @@ object FeatureDiagnostics {
             Timber.tag("FeatureDiagnostics").w(error, "Unable to clear diagnostics")
             false
         }
-        return (focusedCapture?.clear() ?: true) && cleared
+        val focusedCleared = synchronized(artworkBaselineLock) {
+            val capture = focusedCapture
+            val result = capture?.clear() ?: true
+            if (result && capture?.state()?.enabled == true) replayArtworkBaselines(capture)
+            result
+        }
+        return focusedCleared && cleared
     }
 }

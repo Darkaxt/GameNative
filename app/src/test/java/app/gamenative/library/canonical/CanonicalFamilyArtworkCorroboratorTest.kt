@@ -36,6 +36,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.rules.TemporaryFolder
 import org.junit.rules.Timeout
 import org.junit.runner.RunWith
@@ -48,8 +50,15 @@ import org.robolectric.annotation.GraphicsMode
 @Config(application = android.app.Application::class, manifest = Config.NONE, sdk = [29])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class CanonicalFamilyArtworkCorroboratorTest {
-    @get:Rule val timeout = Timeout.seconds(30)
-    @get:Rule val temporary = TemporaryFolder()
+    val temporary = TemporaryFolder()
+    @get:Rule val testRules: RuleChain = RuleChain.outerRule(temporary)
+        .around(object : ExternalResource() {
+            override fun before() {
+                // Run after Robolectric environment setup, outside the behavioral deadline.
+                assertTrue(ArtworkFeatureFixtures.artwork().isValid())
+            }
+        })
+        .around(Timeout.seconds(30))
     private val cards = listOf(card(1, "Harbour adventure"), card(2, "Collector bonus pack"))
     private val runtimes: MutableMap<OwnedCopyKey, OwnedCopyRuntimeResult> = cards.associate { it.copies.single().key to available(it) }.toMutableMap()
     private val reads = mutableListOf<OwnedCopyKey>()

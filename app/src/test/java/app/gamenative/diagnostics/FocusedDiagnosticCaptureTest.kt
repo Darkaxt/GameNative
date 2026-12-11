@@ -419,6 +419,160 @@ class FocusedDiagnosticCaptureTest {
         }
     }
 
+    @Test
+    fun sharedCausalBoundariesSurviveSchedulerThrottleAndTargetPairFlood() {
+        val capture = capture()
+        capture.start("DREDGE")
+        capture.recordScheduler(scheduler())
+        repeat(100) { capture.record(event("DREDGE", "COMPARED")) }
+        listOf("REPLACE_INTENT", "WORKER_CANCEL_REQUESTED", "WORKER_TERMINATED", "WORKER_JOINED",
+            "FRONTIER_RETAINED", "OBSERVATION_ENDED").forEach { capture.record(causal(it)) }
+        val boundaries = capture.report().events.filter { it.attributes["operation"] == "ARTWORK_CAUSAL" }
+        assertEquals(6, boundaries.size)
+        assertEquals("OBSERVATION_ENDED", boundaries.last().attributes["stage"])
+        assertTrue(boundaries.all { it.attributes["reason"] == "INPUT_CHANGED" })
+    }
+
+    @Test
+    fun causalBoundaryWhitelistRejectsForgedIdentityAndArbitraryValuesOnRecordAndExport() {
+        val capture = capture()
+        capture.start("DREDGE")
+        val forged = causal("WORKER_JOINED").copy(attributes = causal("WORKER_JOINED").attributes + mapOf(
+            "public_url" to "https://images.gog.com/forged.jpg", "public_url_id" to "aaaaaaaaaaaaaaaa",
+            "public_content_id" to "bbbbbbbbbbbbbbbb", "account_id" to "private-account",
+            "public_title" to "Unrelated game", "source" to "GOG", "work_operation" to "private-operation",
+            "waiting_reference_token" to "-1", "owner_id" to "not-an-owner",
+            "error_type" to "arbitrary-exception", "change_categories" to "ARTWORK,private-title",
+            "reference_count" to "-1", "origin_generation" to "not-a-generation"))
+        capture.record(forged)
+        File(temporary.root, "feature-events.0.jsonl").appendText(Json.encodeToString(forged) + "\n")
+        capture.record(event("").copy(attributes = mapOf("public_url_id" to "aaaaaaaaaaaaaaaa")))
+        val events = capture.report().events
+        assertEquals(2, events.size)
+        assertTrue(events.all { it.attributes == causal("WORKER_JOINED").attributes })
+        val invalid = causal("WORKER_JOINED").copy(attributes = causal("WORKER_JOINED").attributes + ("reason" to "private failure"))
+        capture.record(invalid)
+        assertEquals(events, capture.report().events)
+    }
+
+    @Test
+    fun concurrentObservationsKeepIndependentSchedulerThrottleAndLatestSnapshots() {
+        var now = 0L
+        val capture = capture(monotonicClockMs = { now })
+        capture.start("DREDGE")
+        fun observed(id: String, rank: Int) = scheduler(rank = rank).let {
+            it.copy(attributes = it.attributes + ("observation_id" to id))
+        }
+        capture.recordScheduler(observed("11", 1))
+        capture.recordScheduler(observed("12", 1))
+        now = 100L
+        capture.recordScheduler(observed("11", 2))
+        capture.recordScheduler(observed("12", 3))
+        assertEquals(2, persistedEvents().size)
+        now = 500L
+        val snapshots = capture.report().events.filter { it.attributes["stage"] == "CAPTURE_SNAPSHOT" }
+        assertEquals(setOf("11", "12"), snapshots.map { it.attributes["observation_id"] }.toSet())
+        assertEquals(setOf("2", "3"), snapshots.map { it.attributes["producer_rank"] }.toSet())
+        assertTrue(snapshots.all { it.attributes["snapshot_age_ms"] == "400" })
+    }
+
+    @Test
+    fun schedulerOperationBoundariesAreRetainedWithoutTreatingProgressAsNewOperations() {
+        val capture = capture()
+        capture.start("DREDGE")
+        fun operation(name: String, progress: Int) = scheduler().let { it.copy(attributes = it.attributes + mapOf(
+            "preparation_operation" to name, "preparation_progress" to "$progress", "preparation_total" to "2",
+            "preparation_operation_elapsed_ms" to "0")) }
+        capture.recordScheduler(operation("NATIVE_LOOKUP", 0))
+        capture.recordScheduler(operation("NATIVE_LOOKUP", 1))
+        capture.recordScheduler(operation("IDLE", 0))
+        val events = persistedEvents()
+        assertEquals(listOf("NATIVE_LOOKUP", "IDLE"), events.map { it.attributes["preparation_operation"] })
+        assertEquals("0", events.first().attributes["preparation_progress"])
+        assertEquals("2", events.first().attributes["preparation_total"])
+    }
+
+    @Test
+    fun causalCaptureRemainsCompleteUntilFullAndReportsWriteFailures() {
+        val capture = capture(maxBytes = 1_024)
+        capture.start("DREDGE")
+        repeat(100) { capture.record(causal("WORKER_JOINED")) }
+        assertTrue(capture.state().full)
+        val retained = capture.report().events
+        assertTrue(retained.isNotEmpty())
+        assertTrue(File(temporary.root, "feature-events.0.jsonl").length() <= 1_024)
+        capture.record(causal("OBSERVATION_ENDED"))
+        assertEquals(retained, capture.report().events)
+        assertTrue(capture.clear())
+        assertTrue(File(temporary.root, "feature-events.0.jsonl").mkdir())
+        capture.record(causal("WORKER_JOINED"))
+        assertTrue(capture.state().writeFailures > 0)
+    }
+
+    @Test
+    fun causalCancellationForcesLinkedPrecancelFrontierBeforeCleanup() {
+        var now = 0L
+        val capture = capture(monotonicClockMs = { now })
+        capture.start("DREDGE")
+        fun observed(id: String, producer: String, rank: Int) = scheduler(producer = producer, rank = rank).let {
+            it.copy(durationMs = 100L, attributes = it.attributes + mapOf(
+                "observation_id" to id, "producer_elapsed_ms" to "7"))
+        }
+        capture.recordScheduler(observed("11", "ACQUIRE", 1))
+        capture.recordScheduler(observed("12", "ACQUIRE", 1))
+        now = 100L
+        capture.recordScheduler(observed("11", "CACHE_WRITE", 2))
+        capture.recordScheduler(observed("12", "CACHE_WRITE", 3))
+        assertEquals(2, persistedEvents().size)
+        now = 150L
+        capture.record(causal("WORKER_CANCEL_REQUESTED"))
+        val beforeCleanup = persistedEvents()
+        val frontier = beforeCleanup.singleOrNull { it.attributes["stage"] == "CAPTURE_SNAPSHOT" }
+        assertTrue("Cancellation must first flush its linked, throttled precancel frontier", frontier != null)
+        val snapshot = requireNotNull(frontier)
+        assertEquals("11", snapshot.attributes["observation_id"])
+        assertEquals("CACHE_WRITE", snapshot.attributes["producer_phase"])
+        assertEquals("2", snapshot.attributes["producer_rank"])
+        assertEquals("50", snapshot.attributes["snapshot_age_ms"])
+        assertEquals("7", snapshot.attributes["producer_elapsed_ms"])
+        assertEquals(100L, snapshot.durationMs)
+        assertEquals("WORKER_CANCEL_REQUESTED", beforeCleanup.last().attributes["stage"])
+        assertEquals(snapshot, beforeCleanup[beforeCleanup.lastIndex - 1])
+        now = 200L
+        val cleanup = observed("11", "CACHE_FLUSH", 2)
+        capture.recordScheduler(cleanup.copy(attributes = cleanup.attributes + ("producer_operation" to "CACHE_FLUSH")))
+        assertEquals("CACHE_FLUSH", persistedEvents().last().attributes["producer_operation"])
+    }
+
+    @Test
+    fun targetCausalEventsUseTitleFilterAndValidatedPublicOriginalWithoutAssociatingAnonymousMetrics() {
+        val capture = capture()
+        capture.start("DREDGE")
+        val target = causal("ACQUISITION_STARTED").let { it.copy(attributes = it.attributes + mapOf(
+            "causal_scope" to "GAME", "public_title" to "DREDGE", "source" to "GOG", "provider" to "GOG",
+            "public_url" to "https://images.gog.com/causal-target.jpg", "public_url_id" to "cccccccccccccccc",
+            "public_content_id" to "aaaaaaaaaaaaaaaa")) }
+        capture.record(target.copy(attributes = target.attributes + ("public_title" to "Unrelated game")))
+        capture.record(target)
+        val retained = capture.report().events
+        assertEquals(1, retained.size)
+        val attributes = retained.single().attributes
+        assertEquals("GAME", attributes["causal_scope"])
+        assertEquals("DREDGE", attributes["public_title"])
+        assertEquals("https://images.gog.com/causal-target.jpg", attributes["public_url"])
+        assertFalse("Causal original IDs must be derived from the validated public URL", attributes["public_url_id"] == "cccccccccccccccc")
+        assertFalse(attributes.containsKey("public_content_id"))
+        capture.record(event("").copy(attributes = mapOf("public_url_id" to requireNotNull(attributes["public_url_id"]))))
+        assertEquals(retained, capture.report().events)
+    }
+
+    private fun causal(stage: String) = DiagnosticEvent(
+        timestampEpochMs = 1, sessionId = "synthetic", area = DiagnosticArea.MATCHING,
+        name = DiagnosticEventName.GAME_RESOLUTION, outcome = DiagnosticOutcome.STARTED,
+        attributes = mapOf("operation" to "ARTWORK_CAUSAL", "observation_id" to "11", "correlation_id" to "1",
+            "stage" to stage, "reason" to "INPUT_CHANGED"),
+    )
+
     private fun persistedEvents(): List<DiagnosticEvent> = File(temporary.root, "feature-events.0.jsonl")
         .takeIf { it.isFile }?.readLines().orEmpty().filter { it.isNotBlank() }
         .map { Json.decodeFromString<DiagnosticEvent>(it) }

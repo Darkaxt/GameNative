@@ -12,10 +12,13 @@ import app.gamenative.library.metadata.MetadataClock
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -595,58 +598,95 @@ class ArtworkGroupingTraceTest {
     }
 
     @Test fun lastVisualPeerRetirementCancelsWithoutReacquiringAndRecoversWhenPeerReturns() = runBlocking {
-        withTimeout(10_000) {
-            val cache = ArtworkFeatureCache(temporary.newFolder(), MetadataClock { 100L })
-            val entered = CompletableDeferred<Unit>()
-            val cleaned = CompletableDeferred<Unit>()
-            val singletonFinished = CompletableDeferred<Unit>()
-            val acquired = mutableListOf<ArtworkReference>()
-            var blocked = true
-            val upstream = MutableSharedFlow<List<CanonicalLibraryCard>>(replay = 1)
-            val emitted = Channel<List<CanonicalLibraryCard>>(Channel.UNLIMITED)
-            val sink = object : CanonicalLibraryDiagnosticSink by diagnostics {
-                override fun artworkState(game: ArtworkGameTrace, observation: ArtworkTraceObservation) {
-                    diagnostics.artworkState(game, observation)
-                    if (game.publicTitle == "DREDGE 2" && observation.stage == ArtworkTraceStage.FINISHED)
-                        singletonFinished.complete(Unit)
-                }
-            }
-            val producer = owner(cache, source {
-                acquired += it
-                if (it.url == url("2") && blocked) {
-                    entered.complete(Unit)
-                    try { awaitCancellation() } finally { cleaned.complete(Unit) }
-                }
-                features(it)
-            }, diagnosticSink = sink)
-            val collector = launch { producer.observe(upstream).collect { emitted.send(it) } }
-            try {
-                upstream.emit(cards)
-                entered.await()
-                upstream.emit(listOf(cards.last()))
-                cleaned.await()
-                singletonFinished.await()
-                assertEquals("Retirement must not restart acquisition without a visual peer",
-                    listOf(url("1"), url("2")), acquired.map { it.url })
-                val retiredSnapshots = mutableListOf<List<CanonicalLibraryCard>>()
-                while (true) retiredSnapshots += emitted.tryReceive().getOrNull() ?: break
-                assertEquals(listOf(cards.last()), retiredSnapshots.last())
-                assertFalse(retiredSnapshots.flatten().any { it.isPresentationFamily })
-
-                blocked = false
-                upstream.emit(cards)
-                var family: CanonicalLibraryCard
-                while (true) {
-                    val snapshot = emitted.receive()
-                    if (snapshot.size == 1 && snapshot.single().isPresentationFamily) {
-                        family = snapshot.single()
-                        break
+        var phase = "FIXTURE_SETUP"
+        var teardown = "NOT_STARTED"
+        var beforeCleanup: String? = null
+        var snapshot: () -> String = { "phase=$phase" }
+        try {
+            withTimeout(10_000) {
+                val cache = ArtworkFeatureCache(temporary.newFolder(), MetadataClock { 100L })
+                val entered = CompletableDeferred<Unit>()
+                val cleaned = CompletableDeferred<Unit>()
+                val singletonFinished = CompletableDeferred<Unit>()
+                val acquired = Collections.synchronizedList(mutableListOf<ArtworkReference>())
+                val lastScheduler = AtomicReference<ArtworkSchedulerSnapshot>()
+                val lastCausal = AtomicReference<ArtworkCausalSnapshot>()
+                var blocked = true
+                val upstream = MutableSharedFlow<List<CanonicalLibraryCard>>(replay = 1)
+                val emitted = Channel<List<CanonicalLibraryCard>>(Channel.UNLIMITED)
+                val sink = object : CanonicalLibraryDiagnosticSink by diagnostics {
+                    override fun artworkScheduler(snapshot: ArtworkSchedulerSnapshot) { lastScheduler.set(snapshot) }
+                    override fun artworkCausal(snapshot: ArtworkCausalSnapshot) { lastCausal.set(snapshot) }
+                    override fun artworkState(game: ArtworkGameTrace, observation: ArtworkTraceObservation) {
+                        diagnostics.artworkState(game, observation)
+                        if (game.publicTitle == "DREDGE 2" && observation.stage == ArtworkTraceStage.FINISHED)
+                            singletonFinished.complete(Unit)
                     }
                 }
-                assertEquals(cards.flatMap { it.copies }.toSet(), family.copies.toSet())
-                assertEquals("The returned peer must enable a fresh acquisition", 2, acquired.count { it.url == url("2") })
-                assertEquals(cards.associate { it.copies.single().key to it.canonicalId }, family.copyCanonicalIds)
-            } finally { collector.cancelAndJoin(); emitted.cancel() }
+                val producer = owner(cache, source {
+                    acquired += it
+                    if (it.url == url("2") && blocked) {
+                        entered.complete(Unit)
+                        try { awaitCancellation() } finally { cleaned.complete(Unit) }
+                    }
+                    features(it)
+                }, diagnosticSink = sink)
+                val collector = launch { producer.observe(upstream).collect { emitted.send(it) } }
+                snapshot = {
+                    "phase=$phase entered=${entered.isCompleted} cleaned=${cleaned.isCompleted} " +
+                        "singletonFinished=${singletonFinished.isCompleted} " +
+                        "collector(active=${collector.isActive},completed=${collector.isCompleted},cancelled=${collector.isCancelled}) " +
+                        "acquired=${synchronized(acquired) { acquired.map { it.url } }} " +
+                        "scheduler=${lastScheduler.get()} causal=${lastCausal.get()}"
+                }
+                try {
+                    phase = "INITIAL_INPUT"
+                    upstream.emit(cards)
+                    phase = "INITIAL_ACQUISITION_ENTERED"
+                    entered.await()
+                    phase = "RETIREMENT_INPUT"
+                    upstream.emit(listOf(cards.last()))
+                    phase = "RETIREMENT_ACQUISITION_CLEANUP"
+                    cleaned.await()
+                    phase = "SINGLETON_FINISHED"
+                    singletonFinished.await()
+                    phase = "RETIREMENT_ASSERTIONS"
+                    assertEquals("Retirement must not restart acquisition without a visual peer",
+                        listOf(url("1"), url("2")), acquired.map { it.url })
+                    val retiredSnapshots = mutableListOf<List<CanonicalLibraryCard>>()
+                    while (true) retiredSnapshots += emitted.tryReceive().getOrNull() ?: break
+                    assertEquals(listOf(cards.last()), retiredSnapshots.last())
+                    assertFalse(retiredSnapshots.flatten().any { it.isPresentationFamily })
+
+                    blocked = false
+                    phase = "RETURN_PEER_INPUT"
+                    upstream.emit(cards)
+                    phase = "RETURNED_FAMILY"
+                    var family: CanonicalLibraryCard
+                    while (true) {
+                        val current = emitted.receive()
+                        if (current.size == 1 && current.single().isPresentationFamily) {
+                            family = current.single()
+                            break
+                        }
+                    }
+                    phase = "RECOVERY_ASSERTIONS"
+                    assertEquals(cards.flatMap { it.copies }.toSet(), family.copies.toSet())
+                    assertEquals("The returned peer must enable a fresh acquisition", 2, acquired.count { it.url == url("2") })
+                    assertEquals(cards.associate { it.copies.single().key to it.canonicalId }, family.copyCanonicalIds)
+                    phase = "BEHAVIOR_COMPLETED"
+                } finally {
+                    // Preserve the actual await frontier before cleanup changes the collector state.
+                    beforeCleanup = snapshot()
+                    teardown = "COLLECTOR_CANCEL_AND_JOIN"
+                    collector.cancelAndJoin()
+                    teardown = "CHANNEL_CANCEL"
+                    emitted.cancel()
+                    teardown = "COMPLETED"
+                }
+            }
+        } catch (error: TimeoutCancellationException) {
+            throw AssertionError("Peer-retirement deadline: teardown=$teardown beforeCleanup=$beforeCleanup current=${snapshot()}", error)
         }
     }
 

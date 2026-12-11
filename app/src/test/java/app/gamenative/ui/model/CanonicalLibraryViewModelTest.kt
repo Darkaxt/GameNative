@@ -1115,6 +1115,42 @@ class CanonicalLibraryViewModelTest {
     }
 
     @Test
+    fun `canonical gate stop carries its initiating reason and recollection has a new owner`() = runTest(dispatcher) {
+        val gateEnabled = AtomicBoolean(true)
+        val cancellations = mutableListOf<String?>()
+        val owners = mutableListOf<kotlin.coroutines.CoroutineContext>()
+        val repository = mockk<CanonicalLibraryRepository>()
+        every { repository.observeCards() } returns flow {
+            owners += kotlinx.coroutines.currentCoroutineContext()
+            try { awaitCancellation() } catch (error: CancellationException) {
+                cancellations += error.message
+                throw error
+            }
+        }
+        val vm = viewModel(repository, gateEnabled = true, gate = CanonicalPublicLibraryGate { gateEnabled.get() },
+            readiness = CanonicalProjectionReadiness().apply { markSucceeded() })
+        runCurrent()
+        assertEquals(1, owners.size)
+        gateEnabled.set(false)
+        vm.onTabChanged(LibraryTab.ALL)
+        runCurrent()
+        assertEquals(listOf("GATE_DISABLED"), cancellations)
+        gateEnabled.set(true)
+        vm.onTabChanged(LibraryTab.ALL)
+        runCurrent()
+        assertEquals(2, owners.size)
+        fun owner(context: kotlin.coroutines.CoroutineContext) = context.fold<kotlin.coroutines.CoroutineContext.Element?>(null) { found, element ->
+            found ?: element.takeIf { it.javaClass.simpleName == "ArtworkObservationOwner" }
+        }
+        val first = requireNotNull(owner(owners[0]))
+        val second = requireNotNull(owner(owners[1]))
+        assertTrue(first != second)
+        assertTrue((first.javaClass.getMethod("getCollectorEpoch").invoke(first) as Long) <
+            (second.javaClass.getMethod("getCollectorEpoch").invoke(second) as Long))
+        viewModelStore.clear()
+    }
+
+    @Test
     fun `canonical parent cancellation does not restart collection`() = runTest(dispatcher) {
         val repository = mockk<CanonicalLibraryRepository>()
         every { repository.observeCards() } returns flow { awaitCancellation() }

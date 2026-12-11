@@ -14,13 +14,14 @@ class ArtworkGameTrace private constructor(
     val correlationId: String,
     val initialMatchMethod: MatchMethod,
     val initialMatchConfidence: MatchConfidence,
+    internal val observationId: Long,
 ) {
     companion object {
-        internal fun from(card: CanonicalLibraryCard, generation: Long, ordinal: Int): ArtworkGameTrace? {
+        internal fun from(card: CanonicalLibraryCard, generation: Long, ordinal: Int, observationId: Long = 0): ArtworkGameTrace? {
             val copy = card.copies.firstOrNull { it.source != GameSource.CUSTOM_GAME && it.nativeTitle.isNotBlank() }
                 ?: return null
             return ArtworkGameTrace(copy.nativeTitle.take(120), copy.source, "$generation-$ordinal",
-                copy.matchMethod, copy.confidence)
+                copy.matchMethod, copy.confidence, observationId)
         }
     }
 }

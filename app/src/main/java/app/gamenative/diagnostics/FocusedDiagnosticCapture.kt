@@ -29,9 +29,13 @@ internal class FocusedDiagnosticCapture(
     private val urls = mutableSetOf<String>()
     private val contents = mutableSetOf<String>()
     private class SchedulerSnapshot(val event: DiagnosticEvent, val receivedAtMs: Long, var lastPersistedAtMs: Long? = null)
-    private var schedulerSnapshot: SchedulerSnapshot? = null
-    private var schedulerLastWriteAtMs: Long? = null
-    private var schedulerLastFullQueueSend: Pair<String?, String?>? = null
+    private class SchedulerTrack(val generation: String, var snapshot: SchedulerSnapshot) {
+        var lastWriteAtMs: Long? = null
+        var lastFullQueueSend: Pair<String?, String?>? = null
+        val operationsStarted = mutableSetOf<String>()
+        val operationsCompleted = mutableSetOf<String>()
+    }
+    private val schedulers = linkedMapOf<String, SchedulerTrack>()
     @Volatile
     private var state = FocusedDiagnosticCaptureState(
         title = preferences.getString("title", "").orEmpty(),
@@ -63,7 +67,7 @@ internal class FocusedDiagnosticCapture(
 
     @Synchronized
     fun stop(): Boolean {
-        flushSchedulerSnapshot()
+        flushSchedulerSnapshots()
         state = state.copy(enabled = false)
         return try { check(save()); true } catch (_: Exception) { failed(); false }
     }
@@ -73,8 +77,11 @@ internal class FocusedDiagnosticCapture(
         if (!state.enabled || state.full || state.title.isBlank()) return
         val safe = event.copy(attributes = DiagnosticRedactor.sanitizePersisted(event.attributes))
         val attributes = safe.attributes
-        // Scheduler evidence has its own identity-free boundary and cannot seed associations.
-        if (attributes["operation"] == "ARTWORK_SCHEDULER") return
+        // Shared evidence has dedicated boundaries and cannot seed per-game associations.
+        when (attributes["operation"]) {
+            "ARTWORK_SCHEDULER" -> return
+            "ARTWORK_CAUSAL" -> { recordCausal(safe); return }
+        }
         val title = attributes["public_title"]
         val url = attributes["public_url_id"]
         val content = attributes["public_content_id"]
@@ -87,36 +94,77 @@ internal class FocusedDiagnosticCapture(
         }
     }
 
+    private fun recordCausal(event: DiagnosticEvent) {
+        val safe = DiagnosticRedactor.sanitizeArtworkCausal(event) ?: return
+        if (safe.attributes["causal_scope"] == "GAME" &&
+            safe.attributes["public_title"]?.contains(state.title, ignoreCase = true) != true) return
+        if (safe.attributes["stage"] in CANCELLATION_INTENTS) {
+            // Retain the real precancel frontier before cleanup replaces it with flush/join work.
+            flushSchedulerSnapshots(safe.attributes["observation_id"])
+        }
+        // Causal boundaries never use the ordinary scheduler's two-second progress throttle.
+        if (!state.full) append(safe)
+        if (safe.attributes["stage"] == "OBSERVATION_ENDED" && safe.attributes["causal_scope"] != "GAME") {
+            schedulers.remove(safe.attributes["observation_id"])
+        }
+    }
+
     @Synchronized
-    internal fun recordScheduler(event: DiagnosticEvent) {
+    internal fun recordScheduler(event: DiagnosticEvent, baseline: Boolean = false) {
         if (!state.enabled || state.full || state.title.isBlank()) return
-        val safe = sanitizeScheduler(event) ?: return
+        val safe = DiagnosticRedactor.sanitizeArtworkScheduler(event, allowSnapshot = baseline) ?: return
         val now = monotonicClockMs()
-        val previous = schedulerSnapshot?.event?.attributes
         val attributes = safe.attributes
+        val observation = attributes["observation_id"] ?: "0"
+        val generation = attributes.getValue("correlation_id")
+        val previousTrack = schedulers[observation]?.takeIf { it.generation == generation }
+        val previous = previousTrack?.snapshot?.event?.attributes
         val snapshot = SchedulerSnapshot(safe, now)
-        schedulerSnapshot = snapshot
-        val generationChanged = previous?.get("correlation_id") != attributes["correlation_id"]
+        val track = previousTrack ?: SchedulerTrack(generation, snapshot).also {
+            schedulers[observation] = it
+            if (schedulers.size > MAX_SCHEDULERS) {
+                schedulers.remove(schedulers.keys.first())
+                failed()
+            }
+        }
+        track.snapshot = snapshot
+        val generationChanged = previous == null
         val terminalBoundary = attributes["stage"] in TERMINAL_STAGES && previous?.get("stage") != attributes["stage"]
         val fullQueueSend = if (attributes["producer_phase"] == "QUEUE_SEND" && attributes["queue_size"] == "64")
             attributes["correlation_id"] to attributes["producer_rank"] else null
-        val newFullQueueSend = fullQueueSend != null && fullQueueSend != schedulerLastFullQueueSend
-        val lastWrite = schedulerLastWriteAtMs
-        if (generationChanged || terminalBoundary || newFullQueueSend || lastWrite == null || now - lastWrite >= SCHEDULER_INTERVAL_MS) {
-            schedulerLastWriteAtMs = now
-            if (fullQueueSend != null) schedulerLastFullQueueSend = fullQueueSend
+        val newFullQueueSend = fullQueueSend != null && fullQueueSend != track.lastFullQueueSend
+        var operationBoundary = false
+        for (lane in LANES) {
+            val operation = attributes["${lane}_operation"]
+            if (operation != null && operation != "IDLE" && track.operationsStarted.add("$lane:$operation")) {
+                operationBoundary = true
+            }
+            val completed = attributes["${lane}_completed_operation"]?.takeUnless { it == "IDLE" }
+                ?: previous?.get("${lane}_operation")?.takeIf { operation == "IDLE" && it != "IDLE" }
+            if (completed != null && track.operationsCompleted.add("$lane:$completed")) operationBoundary = true
+        }
+        val lastWrite = track.lastWriteAtMs
+        // The first start/outcome of each fixed operation is forced, not every feature's callbacks.
+        if (generationChanged || terminalBoundary || newFullQueueSend || operationBoundary ||
+            lastWrite == null || now - lastWrite >= SCHEDULER_INTERVAL_MS) {
+            track.lastWriteAtMs = now
+            if (fullQueueSend != null) track.lastFullQueueSend = fullQueueSend
             if (append(safe)) snapshot.lastPersistedAtMs = now
         }
     }
 
     @Synchronized
     fun report(): FocusedDiagnosticCaptureReport {
-        flushSchedulerSnapshot()
+        flushSchedulerSnapshots()
         val events = try {
             check(store.bytesOnDisk() <= maxBytes)
             store.recent(Int.MAX_VALUE) { failed() }.mapNotNull {
                 val safe = it.copy(attributes = DiagnosticRedactor.sanitizePersisted(it.attributes))
-                if (safe.attributes["operation"] == "ARTWORK_SCHEDULER") sanitizeScheduler(safe, allowSnapshot = true) else safe
+                when (safe.attributes["operation"]) {
+                    "ARTWORK_SCHEDULER" -> DiagnosticRedactor.sanitizeArtworkScheduler(safe, allowSnapshot = true)
+                    "ARTWORK_CAUSAL" -> DiagnosticRedactor.sanitizeArtworkCausal(safe)
+                    else -> safe
+                }
             }
         } catch (_: Exception) { failed(); emptyList() }
         return FocusedDiagnosticCaptureReport(state, events, maxBytes)
@@ -135,31 +183,41 @@ internal class FocusedDiagnosticCapture(
         } catch (_: Exception) { failed(); false }
     }
 
-    private fun flushSchedulerSnapshot() {
+    @Synchronized
+    internal fun markIncomplete(count: Int = 1) = failed(count)
+
+    private fun flushSchedulerSnapshots(observation: String? = null) {
         if (!state.enabled || state.full) return
-        val snapshot = schedulerSnapshot ?: return
+        val tracks = if (observation == null) schedulers.values.toList() else listOfNotNull(schedulers[observation])
         val now = monotonicClockMs()
-        val lastPersistedAt = snapshot.lastPersistedAtMs
-        // A persisted terminal event is final. Running phases can remain blocked without new callbacks,
-        // so later explicit exports must show their age even if the phase-start was already written.
-        if (lastPersistedAt != null && (snapshot.event.attributes["stage"] != "RUNNING" || lastPersistedAt == now)) return
-        val event = snapshot.event.copy(
-            timestampEpochMs = System.currentTimeMillis(),
-            attributes = snapshot.event.attributes + mapOf(
-                "stage" to "CAPTURE_SNAPSHOT",
-                "snapshot_age_ms" to (now - snapshot.receivedAtMs).coerceAtLeast(0L).toString(),
-            ),
-        )
-        // Elapsed values and duration remain measured at observation, not at export time.
-        schedulerLastWriteAtMs = now
-        if (append(event)) snapshot.lastPersistedAtMs = now
+        for (track in tracks) {
+            if (state.full) break
+            val snapshot = track.snapshot
+            val lastPersistedAt = snapshot.lastPersistedAtMs
+            val attributes = snapshot.event.attributes
+            val running = attributes["stage"] == "RUNNING" ||
+                (attributes["stage"] == "CAPTURE_BASELINE" && attributes["baseline_stage"] == "RUNNING")
+            if (!running) {
+                // A failed terminal write may be retried, but never relabelled as ongoing execution.
+                if (lastPersistedAt == null && append(snapshot.event)) snapshot.lastPersistedAtMs = now
+                continue
+            }
+            if (lastPersistedAt == now) continue
+            val initialAge = if (attributes["stage"] == "CAPTURE_BASELINE")
+                attributes["snapshot_age_ms"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L else 0L
+            val additionalAge = (now - snapshot.receivedAtMs).coerceAtLeast(0L)
+            val age = if (initialAge > Long.MAX_VALUE - additionalAge) Long.MAX_VALUE else initialAge + additionalAge
+            val event = snapshot.event.copy(
+                timestampEpochMs = System.currentTimeMillis(),
+                attributes = attributes + mapOf("stage" to "CAPTURE_SNAPSHOT", "snapshot_age_ms" to age.toString()),
+            )
+            // All execution durations remain measured at observation, never advanced at export.
+            track.lastWriteAtMs = now
+            if (append(event)) snapshot.lastPersistedAtMs = now
+        }
     }
 
-    private fun resetScheduler() {
-        schedulerSnapshot = null
-        schedulerLastWriteAtMs = null
-        schedulerLastFullQueueSend = null
-    }
+    private fun resetScheduler() = schedulers.clear()
 
     private fun append(event: DiagnosticEvent): Boolean = try {
         if (store.appendIfFits(event)) true else {
@@ -172,49 +230,18 @@ internal class FocusedDiagnosticCapture(
     private fun save(): Boolean = preferences.edit().putString("title", state.title)
         .putBoolean("enabled", state.enabled).putBoolean("full", state.full).commit()
 
-    private fun failed() {
-        state = state.copy(writeFailures = (state.writeFailures.toLong() + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+    private fun failed(count: Int = 1) {
+        state = state.copy(writeFailures = (state.writeFailures.toLong() + count.coerceAtLeast(0))
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
     }
 
     private companion object {
         val DIGEST = Regex("[a-f0-9]{16}")
         const val SCHEDULER_INTERVAL_MS = 2_000L
+        const val MAX_SCHEDULERS = 512
+        val LANES = listOf("preparation", "producer", "consumer")
         val TERMINAL_STAGES = setOf("FINISHED", "CANCELLED", "FAILED")
-        val SCHEDULER_PHASES = setOf("IDLE", "NATIVE_VALIDATION", "LOAD_BINDINGS", "LOAD_COMPARISONS",
-            "WARM_REVALIDATION", "PRIME_COMPARISONS", "LOAD_FEATURE_HASHES", "ACQUIRE", "NATIVE_REVALIDATION",
-            "CACHE_WRITE", "QUEUE_SEND", "DONE", "MATCHING_LOCK", "INDEX", "RECEIVE", "SHORTLIST", "COMPARE",
-            "INDEX_WRITE", "CACHE_FLUSH", "ACCEPTED_PAIRS", "PUBLISH", "REPLAY_COMPARISONS")
-        val PHASE_ATTRIBUTES = setOf("preparation_phase", "producer_phase", "consumer_phase")
-        val NUMERIC_ATTRIBUTES = setOf(DiagnosticAttribute.CORRELATION_ID, DiagnosticAttribute.ACQUISITION_RANK,
-            DiagnosticAttribute.REFERENCE_COUNT, DiagnosticAttribute.PRODUCER_RANK, DiagnosticAttribute.CONSUMER_RANK,
-            DiagnosticAttribute.ENQUEUED_COUNT, DiagnosticAttribute.DEQUEUED_COUNT, DiagnosticAttribute.COMPLETED_COUNT,
-            DiagnosticAttribute.QUEUE_SIZE, DiagnosticAttribute.QUEUE_HIGH_WATER, DiagnosticAttribute.INDEX_PROGRESS,
-            DiagnosticAttribute.INDEX_TOTAL, DiagnosticAttribute.PRODUCER_ELAPSED_MS, DiagnosticAttribute.CONSUMER_ELAPSED_MS,
-            DiagnosticAttribute.PREPARATION_ELAPSED_MS, DiagnosticAttribute.SNAPSHOT_AGE_MS).map { it.wireName }.toSet()
-
-        fun sanitizeScheduler(event: DiagnosticEvent, allowSnapshot: Boolean = false): DiagnosticEvent? {
-            val safe = DiagnosticRedactor.sanitizePersisted(event.attributes)
-            if (safe["operation"] != "ARTWORK_SCHEDULER") return null
-            val stage = safe["stage"] ?: return null
-            if (stage != "RUNNING" && stage !in TERMINAL_STAGES && !(allowSnapshot && stage == "CAPTURE_SNAPSHOT")) return null
-            val attributes = safe.mapNotNull { (key, value) ->
-                when {
-                    key == "operation" || key == "stage" -> key to value
-                    key in PHASE_ATTRIBUTES && value in SCHEDULER_PHASES -> key to value
-                    key in NUMERIC_ATTRIBUTES -> value.toLongOrNull()?.takeIf { it >= 0L }?.let { key to it.toString() }
-                    else -> null
-                }
-            }.toMap()
-            if (attributes["correlation_id"] == null) return null
-            val outcome = when (stage) {
-                "FINISHED" -> DiagnosticOutcome.SUCCEEDED
-                "CANCELLED" -> DiagnosticOutcome.SKIPPED
-                "FAILED" -> DiagnosticOutcome.FAILED
-                "CAPTURE_SNAPSHOT" -> event.outcome
-                else -> DiagnosticOutcome.STARTED
-            }
-            return event.copy(area = DiagnosticArea.MATCHING, name = DiagnosticEventName.GAME_RESOLUTION,
-                outcome = outcome, attributes = attributes)
-        }
+        val CANCELLATION_INTENTS = setOf("REPLACE_INTENT", "WORKER_CANCEL_REQUESTED", "OBSERVATION_END_INTENT",
+            "ACQUISITION_CANCEL_REQUESTED")
     }
 }

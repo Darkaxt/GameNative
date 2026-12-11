@@ -5,6 +5,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.rules.Timeout
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -15,7 +17,12 @@ import org.robolectric.annotation.GraphicsMode
 @Config(application = android.app.Application::class, manifest = Config.NONE, sdk = [29])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ArtworkVisualIndexTest {
-    @get:Rule val timeout = Timeout.seconds(30)
+    @get:Rule val testRules: RuleChain = RuleChain.outerRule(object : ExternalResource() {
+        override fun before() {
+            // Prepare real descriptors before measuring the index behavior.
+            assertTrue(ArtworkFeatureFixtures.artwork().isValid())
+        }
+    }).around(Timeout.seconds(30))
 
     @Test fun smallLibrariesDoNotNeedAnyCoarseVisualAdmission() {
         val index = ArtworkVisualIndex()

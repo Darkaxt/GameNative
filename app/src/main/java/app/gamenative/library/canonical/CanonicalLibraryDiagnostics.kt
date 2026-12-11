@@ -10,6 +10,7 @@ import app.gamenative.library.canonical.action.ActionFailureReason
 import app.gamenative.library.canonical.action.ActionSelectionPolicy
 import app.gamenative.library.canonical.artwork.ArtworkFeatures
 import app.gamenative.library.canonical.artwork.ArtworkMatch
+import app.gamenative.library.canonical.artwork.ArtworkUrlPolicy
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.reflect.KClass
@@ -38,6 +39,8 @@ interface CanonicalLibraryDiagnosticSink {
     fun artworkState(game: ArtworkGameTrace, observation: ArtworkTraceObservation) = Unit
 
     fun artworkScheduler(snapshot: ArtworkSchedulerSnapshot) = Unit
+
+    fun artworkCausal(snapshot: ArtworkCausalSnapshot) = Unit
 
     fun artworkCompared(images: ArtworkPairDigest, result: ArtworkMatch, elapsedMs: Long) = Unit
 
@@ -120,10 +123,10 @@ internal object NoOpCanonicalLibraryDiagnosticSink : CanonicalLibraryDiagnosticS
 @Singleton
 class FeatureCanonicalLibraryDiagnostics @Inject constructor() : CanonicalLibraryDiagnosticSink {
     override fun artworkScheduler(snapshot: ArtworkSchedulerSnapshot) {
-        if (!FeatureDiagnostics.focusedCaptureState().enabled) return
         FeatureDiagnostics.recordArtworkScheduler(snapshot.elapsedMs.boundedDuration(), mapOf(
             DiagnosticAttribute.OPERATION to "ARTWORK_SCHEDULER",
             DiagnosticAttribute.CORRELATION_ID to snapshot.generation.toString(),
+            DiagnosticAttribute.OBSERVATION_ID to snapshot.observationId.toString(),
             DiagnosticAttribute.STAGE to snapshot.stage.name,
             DiagnosticAttribute.PREPARATION_PHASE to snapshot.preparation.name,
             DiagnosticAttribute.PRODUCER_PHASE to snapshot.producer.name,
@@ -141,7 +144,68 @@ class FeatureCanonicalLibraryDiagnostics @Inject constructor() : CanonicalLibrar
             DiagnosticAttribute.PREPARATION_ELAPSED_MS to snapshot.preparationElapsedMs.boundedDuration().toString(),
             DiagnosticAttribute.PRODUCER_ELAPSED_MS to snapshot.producerElapsedMs.boundedDuration().toString(),
             DiagnosticAttribute.CONSUMER_ELAPSED_MS to snapshot.consumerElapsedMs.boundedDuration().toString(),
+            DiagnosticAttribute.PREPARATION_OPERATION to snapshot.preparationOperation.name,
+            DiagnosticAttribute.PRODUCER_OPERATION to snapshot.producerOperation.name,
+            DiagnosticAttribute.CONSUMER_OPERATION to snapshot.consumerOperation.name,
+            DiagnosticAttribute.PREPARATION_COMPLETED_OPERATION to snapshot.preparationCompletedOperation.name,
+            DiagnosticAttribute.PRODUCER_COMPLETED_OPERATION to snapshot.producerCompletedOperation.name,
+            DiagnosticAttribute.CONSUMER_COMPLETED_OPERATION to snapshot.consumerCompletedOperation.name,
+            DiagnosticAttribute.PREPARATION_PROGRESS to snapshot.preparationProgress.boundedCount(),
+            DiagnosticAttribute.PREPARATION_TOTAL to snapshot.preparationTotal.boundedCount(),
+            DiagnosticAttribute.PRODUCER_PROGRESS to snapshot.producerProgress.boundedCount(),
+            DiagnosticAttribute.PRODUCER_TOTAL to snapshot.producerTotal.boundedCount(),
+            DiagnosticAttribute.CONSUMER_PROGRESS to snapshot.consumerProgress.boundedCount(),
+            DiagnosticAttribute.CONSUMER_TOTAL to snapshot.consumerTotal.boundedCount(),
+            DiagnosticAttribute.PREPARATION_OPERATION_ELAPSED_MS to snapshot.preparationOperationElapsedMs.boundedDuration().toString(),
+            DiagnosticAttribute.PRODUCER_OPERATION_ELAPSED_MS to snapshot.producerOperationElapsedMs.boundedDuration().toString(),
+            DiagnosticAttribute.CONSUMER_OPERATION_ELAPSED_MS to snapshot.consumerOperationElapsedMs.boundedDuration().toString(),
         ))
+    }
+
+    override fun artworkCausal(snapshot: ArtworkCausalSnapshot) {
+        if (snapshot.game != null && !FeatureDiagnostics.focusedCaptureState().enabled) return
+        val attributes = buildMap {
+            put(DiagnosticAttribute.OPERATION, "ARTWORK_CAUSAL")
+            put(DiagnosticAttribute.CAUSAL_SCOPE, if (snapshot.game == null) "SHARED" else "GAME")
+            put(DiagnosticAttribute.OBSERVATION_ID, snapshot.observationId.toString())
+            put(DiagnosticAttribute.CORRELATION_ID, snapshot.generation.toString())
+            put(DiagnosticAttribute.STAGE, snapshot.stage.name)
+            put(DiagnosticAttribute.REASON, snapshot.reason.name)
+            snapshot.ownerId?.let { put(DiagnosticAttribute.OWNER_ID, it.toString()) }
+            snapshot.collectorEpoch?.let { put(DiagnosticAttribute.COLLECTOR_EPOCH, it.toString()) }
+            snapshot.inputRevision?.let { put(DiagnosticAttribute.INPUT_REVISION, it.toString()) }
+            snapshot.previousGeneration?.let { put(DiagnosticAttribute.PREVIOUS_GENERATION, it.toString()) }
+            snapshot.nextGeneration?.let { put(DiagnosticAttribute.NEXT_GENERATION, it.toString()) }
+            snapshot.originGeneration?.let { put(DiagnosticAttribute.ORIGIN_GENERATION, it.toString()) }
+            if (snapshot.changes.isNotEmpty()) {
+                put(DiagnosticAttribute.CHANGE_CATEGORIES, snapshot.changes.sortedBy { it.ordinal }.joinToString(",") { it.name })
+            }
+            snapshot.referenceToken?.let { put(DiagnosticAttribute.REFERENCE_TOKEN, it.toString()) }
+            snapshot.waitingReferenceToken?.let { put(DiagnosticAttribute.WAITING_REFERENCE_TOKEN, it.toString()) }
+            snapshot.cardToken?.let { put(DiagnosticAttribute.CARD_TOKEN, it.toString()) }
+            snapshot.referenceCount?.let { put(DiagnosticAttribute.REFERENCE_COUNT, it.boundedCount()) }
+            snapshot.cardCount?.let { put(DiagnosticAttribute.CARD_COUNT, it.boundedCount()) }
+            snapshot.copyCount?.let { put(DiagnosticAttribute.COPY_COUNT, it.boundedCount()) }
+            snapshot.eligibleCount?.let { put(DiagnosticAttribute.ELIGIBLE_COUNT, it.boundedCount()) }
+            snapshot.addedCardCount?.let { put(DiagnosticAttribute.ADDED_CARD_COUNT, it.boundedCount()) }
+            snapshot.removedCardCount?.let { put(DiagnosticAttribute.REMOVED_CARD_COUNT, it.boundedCount()) }
+            snapshot.addedCopyCount?.let { put(DiagnosticAttribute.ADDED_COPY_COUNT, it.boundedCount()) }
+            snapshot.removedCopyCount?.let { put(DiagnosticAttribute.REMOVED_COPY_COUNT, it.boundedCount()) }
+            snapshot.operation?.let { put(DiagnosticAttribute.WORK_OPERATION, it.name) }
+            snapshot.game?.let { game ->
+                put(DiagnosticAttribute.PUBLIC_TITLE, game.publicTitle)
+                put(DiagnosticAttribute.SOURCE, game.source.name)
+                snapshot.reference?.takeIf {
+                    ArtworkUrlPolicy.Default.groupingUrl(it.source, it.url, it.steamAppId) != null
+                }?.let { reference ->
+                    put(DiagnosticAttribute.PUBLIC_URL, reference.url)
+                    put(DiagnosticAttribute.PUBLIC_URL_ID, ArtworkFeatures.hash(reference.url.toByteArray()).take(16))
+                    put(DiagnosticAttribute.PROVIDER, reference.source.name)
+                    reference.steamAppId?.let { put(DiagnosticAttribute.STEAM_APP_ID, it.toString()) }
+                }
+            }
+        }
+        FeatureDiagnostics.recordArtworkCausal(snapshot.elapsedMs?.boundedDuration(), attributes)
     }
 
     override fun artworkState(game: ArtworkGameTrace, observation: ArtworkTraceObservation) {
@@ -151,6 +215,7 @@ class FeatureCanonicalLibraryDiagnostics @Inject constructor() : CanonicalLibrar
             put(DiagnosticAttribute.PUBLIC_TITLE, game.publicTitle)
             put(DiagnosticAttribute.SOURCE, game.source.name)
             put(DiagnosticAttribute.CORRELATION_ID, game.correlationId)
+            if (game.observationId > 0) put(DiagnosticAttribute.OBSERVATION_ID, game.observationId.toString())
             put(DiagnosticAttribute.INITIAL_MATCH_METHOD, game.initialMatchMethod.name)
             put(DiagnosticAttribute.INITIAL_MATCH_CONFIDENCE, game.initialMatchConfidence.name)
             if (observation.stage != ArtworkTraceStage.FAMILY_PUBLISHED) {

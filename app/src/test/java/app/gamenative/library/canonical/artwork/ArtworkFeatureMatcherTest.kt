@@ -5,12 +5,16 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.Typeface
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -22,7 +26,13 @@ import org.robolectric.junit.rules.TimeoutRule
 @Config(application = Application::class, manifest = Config.NONE, sdk = [29])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ArtworkFeatureMatcherTest {
-    @get:Rule val timeout = TimeoutRule.seconds(30)
+    @get:Rule val testRules: RuleChain = RuleChain.outerRule(object : ExternalResource() {
+        override fun before() {
+            // Initialize real native fonts before the interrupting behavioral deadline.
+            Paint()
+            assertNotNull(Typeface.DEFAULT)
+        }
+    }).around(TimeoutRule.seconds(30))
     private val matcher = ArtworkFeatureMatcher()
 
     @Test fun realDredgeStorefrontBackgroundsMatchDespiteDifferentLayoutAndPoorPhash() {

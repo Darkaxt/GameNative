@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -70,19 +71,47 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
 
     private val matching = Mutex()
     private val traceGeneration = AtomicLong()
-    private data class Evidence(val edges: Set<Pair<CanonicalGameId, CanonicalGameId>>, val trace: ArtworkTraceSession)
+    private data class Evidence(val edges: Set<Pair<CanonicalGameId, CanonicalGameId>>, val trace: ArtworkTraceSession, val scheduler: ArtworkSchedulerTrace)
+    private class WorkerCancellation {
+        private var reported = false
+        @Synchronized fun report(record: () -> Unit) {
+            if (!reported) { reported = true; record() }
+        }
+    }
 
     /** Card/stat updates render immediately, but only artwork/membership/override changes replace the worker. */
     internal fun observe(cardsFlow: Flow<List<CanonicalLibraryCard>>): Flow<List<CanonicalLibraryCard>> = channelFlow {
+        val owner = currentCoroutineContext()[ArtworkObservationOwner]
+        val causal = ArtworkCausalTrace(diagnostics, owner?.ownerId, owner?.collectorEpoch)
         val state = Mutex()
         var latest = emptyList<CanonicalLibraryCard>()
         var generation: List<ArtworkInput>? = null
+        var generationId = 0L
+        var revision = 0L
         var verified = emptySet<Pair<CanonicalGameId, CanonicalGameId>>()
         var worker: Job? = null
-        val acquisitions = PendingAcquisition(this)
+        var workerCancellation = WorkerCancellation()
+        val workerFailure = java.util.concurrent.atomic.AtomicReference<ArtworkCausalReason?>()
+        val acquisitions = PendingAcquisition(this, causal)
+        val cardTokens = mutableMapOf<CanonicalGameId, Long>()
+        var nextCardToken = 0L
+        var endReason = ArtworkCausalReason.UPSTREAM_FAILED
+        causal.event(ArtworkCausalStage.OBSERVATION_STARTED, ArtworkCausalReason.INITIAL)
+        suspend fun joinWorker(reason: ArtworkCausalReason) {
+            val previous = worker ?: return
+            if (!previous.isCompleted) {
+                workerCancellation.report {
+                    causal.event(ArtworkCausalStage.WORKER_CANCEL_REQUESTED, reason, generationId, inputRevision = revision)
+                }
+                previous.cancel(ArtworkObservationCancelled(reason))
+            }
+            previous.join()
+            causal.event(ArtworkCausalStage.WORKER_JOINED, reason, generationId, inputRevision = revision)
+        }
         try {
             cardsFlow.collect { cards ->
                 val input = inputKey(cards)
+                val previous = generation
                 val changed = state.withLock {
                     latest = cards
                     val changed = input != generation
@@ -91,28 +120,117 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                     changed
                 }
                 if (changed) {
-                    worker?.cancelAndJoin()
-                    acquisitions.retain(input.toSet())
+                    val next = traceGeneration.incrementAndGet()
+                    revision++
+                    val oldById = previous.orEmpty().associateBy { it.canonicalId }
+                    val newById = input.associateBy { it.canonicalId }
+                    val movedCopyKeys = identityMoves(previous.orEmpty(), input)
+                    val changes = inputChanges(previous, input) +
+                        if (movedCopyKeys.isEmpty()) emptySet() else setOf(ArtworkInputChange.IDENTITY)
+                    val oldCopies = previous.orEmpty().flatMap { it.copies }.map { it.key }.toSet()
+                    val newCopies = input.flatMap { it.copies }.map { it.key }.toSet()
+                    if (previous != null) causal.event(ArtworkCausalStage.REPLACE_INTENT, ArtworkCausalReason.INPUT_CHANGED,
+                        next, previousGeneration = generationId, nextGeneration = next, changes = changes,
+                        cardCount = input.size, copyCount = newCopies.size, eligibleCount = input.count { it.eligible },
+                        inputRevision = revision, addedCardCount = (newById.keys - oldById.keys).size,
+                        removedCardCount = (oldById.keys - newById.keys).size,
+                        addedCopyCount = (newCopies - oldCopies).size, removedCopyCount = (oldCopies - newCopies).size)
+                    val priorCards = acquisitions.diagnosticCards
+                    val currentCards = cards.associateBy { it.canonicalId }
+                    (oldById.keys + newById.keys).forEach { id ->
+                        val before = oldById[id]
+                        val after = newById[id]
+                        val card = currentCards[id] ?: priorCards[id] ?: return@forEach
+                        val game = ArtworkGameTrace.from(card, next, 0, causal.observationId) ?: priorCards[id]?.let { ArtworkGameTrace.from(it, next, 0, causal.observationId) }
+                        if (game != null) causal.event(ArtworkCausalStage.INPUT_DIFF,
+                            if (before == after) ArtworkCausalReason.UNCHANGED else ArtworkCausalReason.INPUT_CHANGED,
+                            next, previousGeneration = generationId, nextGeneration = next,
+                            changes = (if (previous == null) setOf(ArtworkInputChange.INITIAL) else cardChanges(before, after)) +
+                                if ((before?.copies.orEmpty() + after?.copies.orEmpty()).any { it.key in movedCopyKeys })
+                                    setOf(ArtworkInputChange.IDENTITY) else emptySet(), game = game,
+                            cardToken = cardTokens.getOrPut(id) { ++nextCardToken }, inputRevision = revision,
+                            copyCount = after?.copies?.size ?: 0, eligibleCount = if (after?.eligible == true) 1 else 0)
+                    }
+                    joinWorker(ArtworkCausalReason.INPUT_CHANGED)
+                    acquisitions.retain(input.toSet(), next, generationId, cards)
+                    cardTokens.keys.retainAll(newById.keys)
+                    generationId = next
+                    workerFailure.set(null)
+                    workerCancellation = WorkerCancellation()
+                    val cancellation = workerCancellation
+                    val workerRevision = revision
                     worker = launch {
-                        relationships(cards, acquisitions).collect { evidence ->
-                            state.withLock {
-                                if (generation == input) {
-                                    verified = evidence.edges
-                                    send(projectCards(latest, evidence.edges, evidence.trace))
+                        try {
+                            relationships(cards, acquisitions, causal, next,
+                                if (previous == null) ArtworkCausalReason.INITIAL else ArtworkCausalReason.INPUT_CHANGED,
+                                cancellation, workerRevision).collect { evidence ->
+                                evidence.scheduler.operation(ArtworkSchedulerLane.CONSUMER, ArtworkOperation.STATE_LOCK)
+                                state.withLock {
+                                    evidence.scheduler.operationCompleted(ArtworkSchedulerLane.CONSUMER)
+                                    if (generation == input) {
+                                        verified = evidence.edges
+                                        val projected = projectCards(latest, evidence.edges, evidence.trace)
+                                        artworkWork(evidence.scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CHANNEL_SEND) { send(projected) }
+                                    }
                                 }
                             }
+                        } catch (error: Exception) {
+                            if (error !is kotlinx.coroutines.CancellationException) workerFailure.set(ArtworkCausalReason.WORKER_FAILED)
+                            throw error
                         }
                     }
                 }
             }
+            causal.event(ArtworkCausalStage.UPSTREAM_COMPLETED, ArtworkCausalReason.UPSTREAM_COMPLETED, generationId, inputRevision = revision)
             worker?.join()
+            endReason = ArtworkCausalReason.UPSTREAM_COMPLETED
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            endReason = error.artworkCancellationReason() ?: acquisitions.failureReason ?: workerFailure.get() ?:
+                if (currentCoroutineContext().isActive) ArtworkCausalReason.UPSTREAM_CANCELLED else ArtworkCausalReason.SCOPE_CANCELLED
+            throw error
+        } catch (error: Exception) {
+            endReason = acquisitions.failureReason ?: workerFailure.get() ?: ArtworkCausalReason.UPSTREAM_FAILED
+            throw error
         } finally {
+            causal.event(ArtworkCausalStage.OBSERVATION_END_INTENT, endReason, generationId, inputRevision = revision)
             withContext(NonCancellable) {
-                worker?.cancelAndJoin()
-                acquisitions.close()
+                joinWorker(endReason)
+                acquisitions.close(generationId)
+                causal.event(ArtworkCausalStage.OBSERVATION_ENDED, endReason, generationId, inputRevision = revision)
             }
         }
     }.distinctUntilChanged()
+
+    private fun identityMoves(before: List<ArtworkInput>, after: List<ArtworkInput>): Set<OwnedCopyKey> {
+        val previous = before.flatMap { card -> card.copies.map { it.key to card.canonicalId } }.toMap()
+        return after.flatMap { card -> card.copies.filter { previous[it.key]?.let { id -> id != card.canonicalId } == true }
+            .map { it.key } }.toSet()
+    }
+
+    private fun inputChanges(before: List<ArtworkInput>?, after: List<ArtworkInput>): Set<ArtworkInputChange> {
+        if (before == null) return setOf(ArtworkInputChange.INITIAL)
+        val old = before.associateBy { it.canonicalId }
+        val new = after.associateBy { it.canonicalId }
+        return (old.keys + new.keys).flatMap { cardChanges(old[it], new[it]) }.toSet() - ArtworkInputChange.UNCHANGED
+    }
+
+    private fun cardChanges(before: ArtworkInput?, after: ArtworkInput?): Set<ArtworkInputChange> {
+        if (before == null || after == null) return setOf(ArtworkInputChange.CARDS)
+        val changes = linkedSetOf<ArtworkInputChange>()
+        if (before.canonicalId != after.canonicalId || before.key != after.key) changes += ArtworkInputChange.IDENTITY
+        if (before.members != after.members) changes += ArtworkInputChange.MEMBERS
+        if (before.eligible != after.eligible) changes += ArtworkInputChange.ELIGIBILITY
+        if (before.cardArtwork != after.cardArtwork) changes += ArtworkInputChange.ARTWORK
+        val old = before.copies.associateBy { it.key }
+        val new = after.copies.associateBy { it.key }
+        if (old.keys != new.keys) changes += ArtworkInputChange.COPIES
+        (old.keys intersect new.keys).forEach { key ->
+            if (old.getValue(key).availability != new.getValue(key).availability) changes += ArtworkInputChange.AVAILABILITY
+            if (old.getValue(key).manualDecision != new.getValue(key).manualDecision) changes += ArtworkInputChange.MANUAL_DECISION
+            if (old.getValue(key).artwork != new.getValue(key).artwork) changes += ArtworkInputChange.NATIVE_ARTWORK
+        }
+        return changes.ifEmpty { setOf(ArtworkInputChange.UNCHANGED) }
+    }
 
     internal fun projectBatches(cards: List<CanonicalLibraryCard>): Flow<List<CanonicalLibraryCard>> =
         relationships(cards).map { projectCards(cards, it.edges, it.trace) }.distinctUntilChanged()
@@ -175,9 +293,10 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
         return projected
     }
 
-    private suspend fun compare(left: ArtworkFeatures, right: ArtworkFeatures): ArtworkMatch {
+    private suspend fun compare(left: ArtworkFeatures, right: ArtworkFeatures, scheduler: ArtworkSchedulerTrace): ArtworkMatch {
         val started = System.nanoTime()
-        val result = withContext(Dispatchers.Default) { matcher.compare(left, right) }
+        val result = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.MATCH,
+            dispatcher = Dispatchers.Default) { matcher.compare(left, right) }
         currentCoroutineContext().ensureActive()
         diagnostics.recordSafely {
             artworkCompared(ArtworkPairDigest.from(left, right), result, (System.nanoTime() - started) / 1_000_000)
@@ -190,74 +309,204 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
     }
 
     private class PendingOriginal(val reference: ArtworkReference, var owners: Set<ArtworkInput>,
-        val work: Deferred<ArtworkFeatures?>)
-    private data class FailedOriginal(val owners: Set<ArtworkInput>, val atNanos: Long)
+        val work: Deferred<ArtworkFeatures?>, val generation: Long, val operations: ArtworkOperationContext,
+        val startedAt: Long = System.nanoTime())
+    private data class FailedOriginal(val owners: Set<ArtworkInput>, val atNanos: Long, val generation: Long)
 
     /** Observation-owned scheduling metadata and one acquisition; neither grants native evidence authority. */
-    private inner class PendingAcquisition(private val scope: CoroutineScope) {
+    private inner class PendingAcquisition(private val scope: CoroutineScope, private val causal: ArtworkCausalTrace) {
         private val lock = Mutex()
+        @Volatile var failureReason: ArtworkCausalReason? = null
+            private set
         private var pending: PendingOriginal? = null
+        private var retiring: Pair<PendingOriginal, ArtworkCausalReason>? = null
         private val failures = mutableMapOf<ArtworkReference, FailedOriginal>()
         private val frontier = linkedMapOf<ArtworkReference, Set<ArtworkInput>>()
         private val needsConsumption = hashSetOf<ArtworkReference>()
+        private val consumptionOrigins = mutableMapOf<ArtworkReference, Long>()
+        private val tokenLock = Any()
+        private val tokens = mutableMapOf<ArtworkReference, Long>()
+        private var nextToken = 0L
+        @Volatile var diagnosticCards = emptyMap<CanonicalGameId, CanonicalLibraryCard>()
+            private set
+        @Volatile private var generation = 0L
 
-        suspend fun retain(inputs: Set<ArtworkInput>) {
+        private fun event(stage: ArtworkCausalStage, reason: ArtworkCausalReason, reference: ArtworkReference,
+            owners: Set<ArtworkInput>, origin: Long? = null, previous: Long? = null, elapsed: Long? = null,
+            shared: Boolean = false, waiting: ArtworkReference? = null) {
+            val token = synchronized(tokenLock) { tokens.getOrPut(reference) { ++nextToken } }
+            val waitingToken = synchronized(tokenLock) { waiting?.let { tokens.getOrPut(it) { ++nextToken } } }
+            if (shared) causal.event(stage, reason, generation, previousGeneration = previous,
+                referenceToken = token, originGeneration = origin, elapsedMs = elapsed, waitingReferenceToken = waitingToken)
+            owners.forEach { owner -> diagnosticCards[owner.canonicalId]?.let { card ->
+                ArtworkGameTrace.from(card, generation, 0, causal.observationId)?.let { game -> causal.event(stage, reason, generation,
+                    previousGeneration = previous, referenceToken = token, originGeneration = origin,
+                    elapsedMs = elapsed, game = game, reference = reference, waitingReferenceToken = waitingToken) }
+            } }
+        }
+
+        suspend fun retain(inputs: Set<ArtworkInput>, next: Long, previous: Long, cards: List<CanonicalLibraryCard>) {
             val eligible = inputs.filterTo(hashSetOf()) { it.eligible }.takeIf { it.size >= 2 }.orEmpty()
+            generation = next
             val cancelled = lock.withLock {
+                val currentIds = inputs.mapTo(hashSetOf()) { it.canonicalId }
+                fun retiredReason(owners: Set<ArtworkInput>) = when {
+                    eligible.isEmpty() -> ArtworkCausalReason.NO_VISUAL_PEER
+                    owners.none { it.canonicalId in currentIds } -> ArtworkCausalReason.OWNER_RETIRED
+                    else -> ArtworkCausalReason.OWNER_CHANGED
+                }
                 frontier.entries.removeAll { entry ->
-                    entry.setValue(entry.value.intersect(eligible))
-                    entry.value.isEmpty()
+                    val retained = entry.value.intersect(eligible)
+                    if (retained.isEmpty()) event(ArtworkCausalStage.CONSUMPTION_PENDING, retiredReason(entry.value), entry.key, entry.value,
+                        origin = consumptionOrigins[entry.key], previous = previous)
+                    entry.setValue(retained)
+                    retained.isEmpty()
                 }
                 needsConsumption.retainAll(frontier.keys)
-                failures.entries.removeAll { (_, failure) ->
-                    failure.owners.none { it in eligible } || System.nanoTime() - failure.atNanos >= ORIGINAL_RETRY_NANOS
+                consumptionOrigins.keys.retainAll(needsConsumption)
+                failures.entries.removeAll { (reference, failure) ->
+                    val retired = failure.owners.none { it in eligible }
+                    val expired = System.nanoTime() - failure.atNanos >= ORIGINAL_RETRY_NANOS
+                    if (retired || expired) event(if (expired && !retired) ArtworkCausalStage.COOLDOWN_EXPIRED else ArtworkCausalStage.COOLDOWN_DISCARDED,
+                        if (expired && !retired) ArtworkCausalReason.RETRY_READY else retiredReason(failure.owners),
+                        reference, failure.owners, failure.generation, previous)
+                    retired || expired
                 }
                 pending?.let { current ->
-                    current.owners = current.owners.intersect(eligible)
-                    if (current.owners.isEmpty()) { pending = null; current.work } else null
+                    val retained = current.owners.intersect(eligible)
+                    if (retained.isEmpty()) {
+                        pending = null
+                        val reason = retiredReason(current.owners)
+                        event(ArtworkCausalStage.ACQUISITION_CANCEL_REQUESTED, reason, current.reference, current.owners,
+                            current.generation, previous, shared = true)
+                        (current to reason).also { retiring = it }
+                    } else {
+                        current.owners = retained
+                        event(ArtworkCausalStage.ACQUISITION_RETAINED, ArtworkCausalReason.REUSED_PENDING,
+                            current.reference, retained, current.generation, previous, shared = true)
+                        null
+                    }
                 }
             }
-            cancelled?.cancelAndJoin()
+            cancelled?.let { (current, reason) ->
+                current.work.cancelAndJoin()
+                lock.withLock { if (retiring?.first === current) retiring = null }
+                event(ArtworkCausalStage.ACQUISITION_JOINED, reason, current.reference, current.owners,
+                    current.generation, previous, elapsed = (System.nanoTime() - current.startedAt) / 1_000_000L, shared = true)
+            }
+            diagnosticCards = cards.associateBy { it.canonicalId }
+            lock.withLock {
+                synchronized(tokenLock) { tokens.keys.retainAll(frontier.keys + failures.keys + listOfNotNull(pending?.reference)) }
+                causal.event(ArtworkCausalStage.FRONTIER_RETAINED,
+                    if (previous == 0L) ArtworkCausalReason.INITIAL else ArtworkCausalReason.INPUT_CHANGED, generation,
+                    previousGeneration = previous, referenceCount = frontier.size)
+            }
         }
 
         suspend fun failedReferences(): Set<ArtworkReference> = lock.withLock { failures.keys.toSet() }
 
         suspend fun order(owners: Map<ArtworkReference, Set<ArtworkInput>>, bound: Set<ArtworkReference>): List<ArtworkReference> = lock.withLock {
             // Only currently native-admitted references can retain a waiting position.
-            frontier.entries.removeAll { (reference, prior) -> owners[reference].orEmpty().none { it in prior } }
+            frontier.entries.removeAll { (reference, prior) ->
+                val removed = owners[reference].orEmpty().none { it in prior }
+                if (removed) event(ArtworkCausalStage.CONSUMPTION_PENDING, ArtworkCausalReason.NATIVE_ADMISSION,
+                    reference, prior, consumptionOrigins[reference])
+                removed
+            }
             needsConsumption.retainAll(frontier.keys)
+            consumptionOrigins.keys.retainAll(needsConsumption)
             owners.forEach { (reference, current) -> frontier[reference] = current }
-            frontier.keys.sortedWith(compareBy({ it in bound && it !in needsConsumption }, { it in failures }))
+            synchronized(tokenLock) { tokens.keys.retainAll(frontier.keys + failures.keys + listOfNotNull(pending?.reference)) }
+            frontier.keys.sortedWith(compareBy({ it in bound && it !in needsConsumption }, { it in failures })).also {
+                causal.event(ArtworkCausalStage.FRONTIER_RETAINED, ArtworkCausalReason.NATIVE_ADMISSION, generation, referenceCount = it.size)
+                it.filter { ref -> ref in needsConsumption && ref in bound }.forEach { reference ->
+                    event(ArtworkCausalStage.CONSUMPTION_PENDING, ArtworkCausalReason.WARM_UNCONSUMED, reference,
+                        owners.getValue(reference), consumptionOrigins[reference])
+                }
+            }
         }
 
         suspend fun started(reference: ArtworkReference) = lock.withLock {
             // Arm before cache writes: a cancelled channel must not turn unfinished work into warm tail work.
             needsConsumption.add(reference)
+            consumptionOrigins.putIfAbsent(reference, generation)
+            event(ArtworkCausalStage.CONSUMPTION_STARTED, ArtworkCausalReason.INITIAL, reference,
+                frontier[reference].orEmpty(), consumptionOrigins[reference])
         }
 
         suspend fun enqueued(reference: ArtworkReference) = lock.withLock {
             frontier.remove(reference)?.let { frontier[reference] = it }
         }
 
-        suspend fun consumed(reference: ArtworkReference) = lock.withLock { needsConsumption.remove(reference) }
+        suspend fun consumed(reference: ArtworkReference) = lock.withLock {
+            event(ArtworkCausalStage.CONSUMPTION_COMPLETED, ArtworkCausalReason.FINISHED, reference,
+                frontier[reference].orEmpty(), consumptionOrigins[reference])
+            needsConsumption.remove(reference)
+            consumptionOrigins.remove(reference)
+        }
 
-        suspend fun original(reference: ArtworkReference, owners: Set<ArtworkInput>): ArtworkFeatures? {
+        suspend fun incomplete(reference: ArtworkReference, reason: ArtworkCausalReason) = lock.withLock {
+            event(ArtworkCausalStage.CONSUMPTION_PENDING, reason, reference,
+                frontier[reference].orEmpty(), consumptionOrigins[reference])
+        }
+
+        suspend fun detach(retiredGeneration: Long) = lock.withLock { pending?.operations?.detach(retiredGeneration) }
+
+        suspend fun original(reference: ArtworkReference, owners: Set<ArtworkInput>, scheduler: ArtworkSchedulerTrace): ArtworkFeatures? {
             while (true) {
                 val current = lock.withLock {
                     failures[reference]?.let { failure ->
-                        if (System.nanoTime() - failure.atNanos < ORIGINAL_RETRY_NANOS) return null
+                        if (System.nanoTime() - failure.atNanos < ORIGINAL_RETRY_NANOS) {
+                            event(ArtworkCausalStage.COOLDOWN_SUPPRESSED, ArtworkCausalReason.RETRY_COOLDOWN,
+                                reference, owners, failure.generation)
+                            return null
+                        }
                         failures.remove(reference)
+                        event(ArtworkCausalStage.COOLDOWN_EXPIRED, ArtworkCausalReason.RETRY_READY, reference, owners, failure.generation)
                     }
-                    pending ?: PendingOriginal(reference, owners, scope.async {
-                        this@CanonicalFamilyArtworkCorroborator.original(reference)
-                    }).also { pending = it }
+                    pending?.also {
+                        it.operations.attach(scheduler, generation)
+                        event(ArtworkCausalStage.ACQUISITION_REUSED,
+                            if (it.reference == reference) ArtworkCausalReason.SAME_REFERENCE else ArtworkCausalReason.OTHER_REFERENCE,
+                            it.reference, it.owners, it.generation, it.generation,
+                            (System.nanoTime() - it.startedAt) / 1_000_000L, shared = true)
+                        event(ArtworkCausalStage.ACQUISITION_RESUMED, ArtworkCausalReason.REUSED_PENDING,
+                            it.reference, it.owners, it.generation, it.generation)
+                        if (it.reference != reference) event(ArtworkCausalStage.ACQUISITION_REUSED, ArtworkCausalReason.OTHER_REFERENCE,
+                            reference, owners, it.generation, it.generation,
+                            (System.nanoTime() - it.startedAt) / 1_000_000L, waiting = it.reference)
+                    } ?: run {
+                        val origin = generation
+                        val operations = ArtworkOperationContext(scheduler, generation = origin)
+                        val startedAt = System.nanoTime()
+                        event(ArtworkCausalStage.ACQUISITION_STARTED, ArtworkCausalReason.INITIAL, reference, owners, origin)
+                        PendingOriginal(reference, owners, scope.async(operations) {
+                            try {
+                                this@CanonicalFamilyArtworkCorroborator.original(reference) { reason ->
+                                    event(ArtworkCausalStage.ACQUISITION_COMPLETED, reason, reference, owners, origin,
+                                        elapsed = (System.nanoTime() - startedAt) / 1_000_000L)
+                                }
+                            } catch (error: Exception) {
+                                if (error !is kotlinx.coroutines.CancellationException) {
+                                    failureReason = ArtworkCausalReason.WORKER_FAILED
+                                    event(ArtworkCausalStage.ACQUISITION_COMPLETED, ArtworkCausalReason.WORKER_FAILED,
+                                        reference, owners, origin, elapsed = (System.nanoTime() - startedAt) / 1_000_000L, shared = true)
+                                }
+                                throw error
+                            }
+                        }, origin, operations, startedAt).also { pending = it }
+                    }
                 }
                 val image = current.work.await()
                 currentCoroutineContext().ensureActive()
                 lock.withLock {
                     if (pending === current) {
                         pending = null
-                        if (image == null) failures[current.reference] = FailedOriginal(current.owners, System.nanoTime())
+                        if (image == null) {
+                            failures[current.reference] = FailedOriginal(current.owners, System.nanoTime(), current.generation)
+                            event(ArtworkCausalStage.COOLDOWN_STARTED, ArtworkCausalReason.RETRY_COOLDOWN,
+                                current.reference, current.owners, current.generation)
+                        }
                     }
                 }
                 // A different earlier request may have survived cancellation. Its raw cache work is reusable,
@@ -266,26 +515,65 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
             }
         }
 
-        suspend fun close() {
-            val work = lock.withLock {
-                pending?.work.also { pending = null; failures.clear(); frontier.clear(); needsConsumption.clear() }
+        suspend fun close(currentGeneration: Long) {
+            generation = currentGeneration
+            val current = lock.withLock {
+                pending.also { value ->
+                    if (value != null) event(ArtworkCausalStage.ACQUISITION_CANCEL_REQUESTED, ArtworkCausalReason.OBSERVATION_CLOSED,
+                        value.reference, value.owners, value.generation, shared = true)
+                    pending = null
+                    needsConsumption.forEach { ref -> event(ArtworkCausalStage.CONSUMPTION_PENDING,
+                        ArtworkCausalReason.OBSERVATION_CLOSED, ref, frontier[ref].orEmpty(), consumptionOrigins[ref]) }
+                    failures.clear(); frontier.clear(); needsConsumption.clear(); consumptionOrigins.clear()
+                }
             }
-            work?.cancelAndJoin()
+            if (current != null) {
+                current.work.cancelAndJoin()
+                event(ArtworkCausalStage.ACQUISITION_JOINED, ArtworkCausalReason.OBSERVATION_CLOSED, current.reference,
+                    current.owners, current.generation, elapsed = (System.nanoTime() - current.startedAt) / 1_000_000L, shared = true)
+            }
+            val retired = lock.withLock { retiring.also { retiring = null } }
+            if (retired != null) {
+                val (work, reason) = retired
+                work.work.cancelAndJoin()
+                event(ArtworkCausalStage.ACQUISITION_JOINED, reason, work.reference, work.owners, work.generation,
+                    elapsed = (System.nanoTime() - work.startedAt) / 1_000_000L, shared = true)
+            }
+            synchronized(tokenLock) { tokens.clear() }
+            diagnosticCards = emptyMap()
         }
     }
 
-    private suspend fun original(reference: ArtworkReference): ArtworkFeatures? =
-        try { withTimeoutOrNull(20_000) { features.original(reference) } } catch (_: IOException) { null }
+    private suspend fun original(reference: ArtworkReference, completed: (ArtworkCausalReason) -> Unit = {}): ArtworkFeatures? {
+        var returned = false
+        return try {
+            val result = withTimeoutOrNull(20_000) { features.original(reference).also { returned = true } }
+            completed(if (!returned) ArtworkCausalReason.TIMED_OUT else if (result?.isValid() != true) ArtworkCausalReason.UNAVAILABLE else ArtworkCausalReason.FEATURES_READY)
+            result
+        } catch (_: IOException) {
+            completed(ArtworkCausalReason.IO_FAILED)
+            null
+        }
+    }
 
     private data class Original(val canonicalId: CanonicalGameId, val summary: OwnedCopySummary,
         val runtime: OwnedCopyRuntime, val reference: ArtworkReference)
     private data class AcquiredOriginal(val reference: ArtworkReference, val image: ArtworkFeatures?, val stale: Boolean, val rank: Int)
 
-    private fun relationships(cards: List<CanonicalLibraryCard>, acquisitions: PendingAcquisition? = null): Flow<Evidence> = flow {
-        val generation = traceGeneration.incrementAndGet()
-        val scheduler = ArtworkSchedulerTrace(generation, diagnostics)
+    private fun relationships(cards: List<CanonicalLibraryCard>, acquisitions: PendingAcquisition? = null,
+        observation: ArtworkCausalTrace? = null, requestedGeneration: Long? = null,
+        startReason: ArtworkCausalReason = ArtworkCausalReason.INITIAL,
+        cancellationReported: WorkerCancellation? = null, inputRevision: Long? = null): Flow<Evidence> = flow {
+        val cancellation = cancellationReported ?: WorkerCancellation()
+        val generation = requestedGeneration ?: traceGeneration.incrementAndGet()
+        val owner = currentCoroutineContext()[ArtworkObservationOwner]
+        val causal = observation ?: ArtworkCausalTrace(diagnostics, owner?.ownerId, owner?.collectorEpoch)
+        if (observation == null) causal.event(ArtworkCausalStage.OBSERVATION_STARTED, ArtworkCausalReason.INITIAL)
+        val scheduler = ArtworkSchedulerTrace(generation, diagnostics, causal.observationId)
+        causal.event(ArtworkCausalStage.WORKER_STARTED, startReason, generation)
+        var terminal = ArtworkCausalReason.FINISHED
         val trace = ArtworkTraceSession(cards.mapIndexedNotNull { index, card ->
-            ArtworkGameTrace.from(card, generation, index)?.let { card.canonicalId to it }
+            ArtworkGameTrace.from(card, generation, index, causal.observationId)?.let { card.canonicalId to it }
         }.toMap())
         fun state(id: CanonicalGameId, observation: ArtworkTraceObservation) {
             trace.games[id]?.let { game -> diagnostics.recordSafely { artworkState(game, observation) } }
@@ -295,27 +583,35 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
             state(id, ArtworkTraceObservation.of(value, reference, image, referenceCount = referenceCount, candidateCount = candidateCount))
         val eligible = cards.filter(CanonicalGameFamilyProjection::eligible).sortedBy { it.canonicalId.value }
         cards.forEach { stage(it.canonicalId, if (CanonicalGameFamilyProjection.eligible(it)) ArtworkTraceStage.QUEUED else ArtworkTraceStage.INELIGIBLE) }
-        if (cards.map { it.canonicalId }.distinct().size != cards.size ||
-            cards.flatMap { it.copies }.map { it.key }.let { it.distinct().size != it.size }
-        ) {
-            cards.forEach { stage(it.canonicalId, ArtworkTraceStage.INVALID_MEMBERSHIP) }
-            return@flow
-        }
         try {
+            if (cards.map { it.canonicalId }.distinct().size != cards.size ||
+                cards.flatMap { it.copies }.map { it.key }.let { it.distinct().size != it.size }
+            ) {
+                cards.forEach { stage(it.canonicalId, ArtworkTraceStage.INVALID_MEMBERSHIP) }
+                terminal = ArtworkCausalReason.INVALID_MEMBERSHIP
+                withContext(NonCancellable) { acquisitions?.detach(generation) }
+                scheduler.end(SchedulerStage.FAILED)
+                return@flow
+            }
             // No inter-canonical visual edge is possible without a peer; title/metadata projection still runs.
             if (eligible.size < 2) {
-                emit(Evidence(emptySet(), trace))
+                artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.PUBLISH) { emit(Evidence(emptySet(), trace, scheduler)) }
                 eligible.forEach { state(it.canonicalId, ArtworkTraceObservation.of(ArtworkTraceStage.FINISHED,
                     comparisonCount = 0, acceptedCount = 0)) }
+                withContext(NonCancellable) { acquisitions?.detach(generation) }
                 scheduler.end(SchedulerStage.FINISHED)
                 return@flow
             }
             scheduler.preparing(SchedulerPhase.NATIVE_VALIDATION)
             val originals = arrayListOf<Original>()
+            var nativeProgress = 0
+            val nativeTotal = eligible.sumOf { it.copies.size }
             for (card in eligible) {
                 stage(card.canonicalId, ArtworkTraceStage.NATIVE_VALIDATING)
                 for (summary in card.copies.sortedBy { it.key.toString() }) {
-                    val runtime = currentCopy(summary.key, summary) { reason ->
+                    val runtime = currentCopy(summary.key, summary, scheduler = scheduler,
+                        lane = ArtworkSchedulerLane.PREPARATION, progress = nativeProgress++, total = nativeTotal, causal = causal,
+                        generation = generation) { reason ->
                         stage(card.canonicalId, if (reason == ArtworkEvidenceFailure.NATIVE_COPY_UNAVAILABLE)
                             ArtworkTraceStage.NATIVE_UNAVAILABLE else ArtworkTraceStage.STALE_NATIVE_EVIDENCE)
                     } ?: continue
@@ -386,15 +682,19 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                 }
             }
             scheduler.preparing(SchedulerPhase.LOAD_BINDINGS)
-            withContext(Dispatchers.IO) {
-                byReference.keys.forEach { ref -> cache.contentHash(ref)?.let { contentByReference[ref] = it } }
+            artworkWork(scheduler, ArtworkSchedulerLane.PREPARATION, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) {
+                byReference.keys.forEachIndexed { index, ref ->
+                    scheduler.operation(ArtworkSchedulerLane.PREPARATION, ArtworkOperation.CACHE_READ, index, byReference.size)
+                    cache.contentHash(ref)?.let { contentByReference[ref] = it }
+                }
             }
             fun project(accepted: Set<Pair<String, String>>): Set<Pair<CanonicalGameId, CanonicalGameId>> =
                 edgesFromContent(referencesByCanonical, contentByReference, accepted)
-            suspend fun revalidate(hashes: Set<String>) {
+            suspend fun revalidate(hashes: Set<String>, lane: ArtworkSchedulerLane) {
                 for (original in originals) {
                     if (contentByReference[original.reference] !in hashes) continue
-                    val refreshed = currentCopy(original.summary.key, original.summary)
+                    val refreshed = currentCopy(original.summary.key, original.summary, scheduler = scheduler, lane = lane,
+                        causal = causal, generation = generation)
                     if (refreshed == null || !sameEvidence(original.runtime, refreshed)) {
                         contentByReference.remove(original.reference)
                         unavailable(original.summary.source, ArtworkEvidenceFailure.STALE_NATIVE_COPY)
@@ -403,10 +703,11 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                 }
             }
             scheduler.preparing(SchedulerPhase.LOAD_COMPARISONS)
-            val savedComparisons = withContext(Dispatchers.IO) { cache.comparisonResults() }
+            val savedComparisons = artworkWork(scheduler, ArtworkSchedulerLane.PREPARATION, ArtworkOperation.CACHE_READ,
+                dispatcher = Dispatchers.IO) { cache.comparisonResults() }
             val warm = savedComparisons.filterValues { it }.keys
             scheduler.preparing(SchedulerPhase.WARM_REVALIDATION)
-            revalidate(warm.flatMap { listOf(it.first, it.second) }.toSet())
+            revalidate(warm.flatMap { listOf(it.first, it.second) }.toSet(), ArtworkSchedulerLane.PREPARATION)
             byReference.forEach { (reference, sources) -> contentByReference[reference]?.let { content ->
                 sources.map { it.canonicalId }.distinct().forEach { id ->
                     state(id, ArtworkTraceObservation.of(ArtworkTraceStage.ORIGINAL_CACHE_BOUND,
@@ -421,7 +722,7 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                 rememberComparison(pair.first, pair.second, if (accepted) ArtworkTraceMatchResult.ACCEPTED else ArtworkTraceMatchResult.REJECTED)
             }
             for (pair in warm) compared(pair.first, pair.second, accepted = true, cached = true)
-            emit(Evidence(project(warm), trace))
+            artworkWork(scheduler, ArtworkSchedulerLane.PREPARATION, ArtworkOperation.PUBLISH) { emit(Evidence(project(warm), trace, scheduler)) }
             val failed = acquisitions?.failedReferences().orEmpty()
             val inputs = inputKey(cards).associateBy { it.canonicalId }
             val referenceOwners = byReference.mapValues { (_, sources) -> sources.map { inputs.getValue(it.canonicalId) }.toSet() }
@@ -443,7 +744,8 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                 }
             }
             scheduler.preparing(SchedulerPhase.LOAD_FEATURE_HASHES)
-            val indexedHashes = withContext(Dispatchers.IO) { cache.featureHashes() }
+            val indexedHashes = artworkWork(scheduler, ArtworkSchedulerLane.PREPARATION, ArtworkOperation.CACHE_READ,
+                dispatcher = Dispatchers.IO) { cache.featureHashes() }
             scheduler.preparing(SchedulerPhase.DONE)
             coroutineScope {
                 // Bound queued descriptors, not just cache-write failures: cache eviction cannot lose queued work.
@@ -458,11 +760,16 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                             sources.map { it.canonicalId }.distinct().forEach { stage(it, ArtworkTraceStage.ORIGINAL_FETCHING, reference) }
                             val owners = referenceOwners.getValue(reference)
                             acquisitions?.started(reference)
-                            val image = if (acquisitions == null) original(reference) else acquisitions.original(reference, owners)
+                            scheduler.operation(ArtworkSchedulerLane.PRODUCER, ArtworkOperation.ACQUISITION)
+                            val image = if (acquisitions == null) withContext(ArtworkOperationContext(scheduler, generation = generation)) {
+                                original(reference)
+                            } else acquisitions.original(reference, owners, scheduler)
+                            scheduler.operationCompleted(ArtworkSchedulerLane.PRODUCER)
                             currentCoroutineContext().ensureActive()
                             scheduler.producing(SchedulerPhase.NATIVE_REVALIDATION, rank)
                             val stale = sources.any { source ->
-                                currentCopy(source.summary.key, source.summary)?.let { sameEvidence(source.runtime, it) } != true
+                                currentCopy(source.summary.key, source.summary, scheduler = scheduler,
+                                    lane = ArtworkSchedulerLane.PRODUCER, causal = causal, generation = generation)?.let { sameEvidence(source.runtime, it) } != true
                             }
                             val usable = image?.takeIf { it.isValid() && !stale }
                             if (usable == null) {
@@ -472,7 +779,7 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                     if (stale) ArtworkTraceStage.STALE_NATIVE_EVIDENCE else ArtworkTraceStage.ORIGINAL_UNAVAILABLE, reference) }
                             } else {
                                 scheduler.producing(SchedulerPhase.CACHE_WRITE, rank)
-                                withContext(Dispatchers.IO) {
+                                artworkWork(scheduler, ArtworkSchedulerLane.PRODUCER, ArtworkOperation.CACHE_WRITE, dispatcher = Dispatchers.IO) {
                                     if (cache.contentHash(reference) != usable.contentHash || cache.feature(usable.contentHash) == null)
                                         cache.put(reference, usable)
                                 }
@@ -480,7 +787,9 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                 sources.map { it.canonicalId }.distinct().forEach { stage(it, ArtworkTraceStage.FEATURES_READY, reference, usable) }
                             }
                             scheduler.producing(SchedulerPhase.QUEUE_SEND, rank)
-                            acquired.send(AcquiredOriginal(reference, usable, stale, rank))
+                            artworkWork(scheduler, ArtworkSchedulerLane.PRODUCER, ArtworkOperation.QUEUE_SEND) {
+                                acquired.send(AcquiredOriginal(reference, usable, stale, rank))
+                            }
                             scheduler.enqueued(rank)
                             acquisitions?.enqueued(reference)
                         }
@@ -492,15 +801,19 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                 }
                 try {
                     scheduler.consuming(SchedulerPhase.MATCHING_LOCK)
+                    scheduler.operation(ArtworkSchedulerLane.CONSUMER, ArtworkOperation.MUTEX_WAIT)
                     matching.withLock {
+                        scheduler.operationCompleted(ArtworkSchedulerLane.CONSUMER)
                         try {
                             scheduler.consuming(SchedulerPhase.INDEX)
                             val index = ArtworkVisualIndex()
                             scheduler.indexed(0, indexedHashes.size)
                             for ((position, hash) in indexedHashes.withIndex()) {
                                 currentCoroutineContext().ensureActive()
-                                withContext(Dispatchers.IO) { cache.feature(hash) }?.let { evidence ->
-                                    withContext(Dispatchers.Default) { index.add(evidence) }
+                                artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, position, indexedHashes.size,
+                                    Dispatchers.IO) { cache.feature(hash) }?.let { evidence ->
+                                    artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.INDEX_BUILD, position, indexedHashes.size,
+                                        Dispatchers.Default) { index.add(evidence) }
                                 }
                                 scheduler.indexed(position + 1, indexedHashes.size)
                             }
@@ -513,7 +826,8 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                 val image = result.image
                                 // Acquisition and queue residence confer no lasting native authority.
                                 val stale = result.stale || sources.any { source ->
-                                    currentCopy(source.summary.key, source.summary)?.let { sameEvidence(source.runtime, it) } != true
+                                    currentCopy(source.summary.key, source.summary, scheduler = scheduler,
+                                    lane = ArtworkSchedulerLane.CONSUMER, causal = causal, generation = generation)?.let { sameEvidence(source.runtime, it) } != true
                                 }
                                 if (image == null || stale) {
                                     if (stale && !result.stale) {
@@ -521,10 +835,11 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                         sources.map { it.canonicalId }.distinct().forEach { stage(it, ArtworkTraceStage.STALE_NATIVE_EVIDENCE, reference) }
                                     }
                                     contentByReference.remove(reference)
+                                    acquisitions?.incomplete(reference, if (stale) ArtworkCausalReason.BINDING_STALE else ArtworkCausalReason.UNAVAILABLE)
                                     scheduler.consuming(SchedulerPhase.ACCEPTED_PAIRS)
-                                    val accepted = withContext(Dispatchers.IO) { cache.acceptedPairs() }
+                                    val accepted = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) { cache.acceptedPairs() }
                                     scheduler.consuming(SchedulerPhase.PUBLISH)
-                                    emit(Evidence(project(accepted), trace))
+                                    artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.PUBLISH) { emit(Evidence(project(accepted), trace, scheduler)) }
                                     scheduler.completed()
                                     scheduler.consuming(SchedulerPhase.RECEIVE)
                                     continue
@@ -534,9 +849,9 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                 scheduler.consuming(SchedulerPhase.REPLAY_COMPARISONS)
                                 replayComparisons(image.contentHash, acceptedOnly = true)
                                 scheduler.consuming(SchedulerPhase.SHORTLIST)
-                                val indexed = withContext(Dispatchers.IO) { cache.isIndexed(image.contentHash) }
+                                val indexed = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) { cache.isIndexed(image.contentHash) }
                                 val pending = if (indexed) emptyList()
-                                    else withContext(Dispatchers.Default) { index.candidates(image) }
+                                    else artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.SHORTLIST, dispatcher = Dispatchers.Default) { index.candidates(image) }
                                 sources.map { it.canonicalId }.distinct().forEach { stage(it,
                                     if (indexed) ArtworkTraceStage.CACHE_HIT else ArtworkTraceStage.SHORTLISTED,
                                     reference, image, candidateCount = pending.size) }
@@ -544,8 +859,8 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                 for (other in pending) {
                                     currentCoroutineContext().ensureActive()
                                     scheduler.consuming(SchedulerPhase.SHORTLIST)
-                                    val cached = withContext(Dispatchers.IO) { cache.comparison(image.contentHash, other) }
-                                    val candidate = withContext(Dispatchers.IO) { cache.feature(other) }
+                                    val cached = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) { cache.comparison(image.contentHash, other) }
+                                    val candidate = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) { cache.feature(other) }
                                     if (candidate == null) {
                                         completed = false
                                         continue
@@ -555,10 +870,10 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                         continue
                                     }
                                     scheduler.consuming(SchedulerPhase.COMPARE)
-                                    val match = compare(image, candidate)
+                                    val match = compare(image, candidate, scheduler)
                                     compared(image.contentHash, candidate.contentHash, match.accepted, false, match.completed)
                                     currentCoroutineContext().ensureActive()
-                                    if (match.completed) withContext(Dispatchers.IO) { cache.putComparison(image.contentHash, other, match.accepted) }
+                                    if (match.completed) artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_WRITE, dispatcher = Dispatchers.IO) { cache.putComparison(image.contentHash, other, match.accepted) }
                                     else {
                                         completed = false
                                         unavailable(reference.source, ArtworkEvidenceFailure.NATIVE_MATCHER_UNAVAILABLE)
@@ -566,39 +881,50 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
                                 }
                                 val identicalOwners = byReference.filterKeys { contentByReference[it] == image.contentHash }
                                     .values.flatten().map { it.canonicalId }.distinct()
-                                if (identicalOwners.size > 1 && withContext(Dispatchers.IO) { cache.comparison(image.contentHash, image.contentHash) } == null) {
+                                if (identicalOwners.size > 1 && artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) { cache.comparison(image.contentHash, image.contentHash) } == null) {
                                     scheduler.consuming(SchedulerPhase.COMPARE)
-                                    val match = compare(image, image)
+                                    val match = compare(image, image, scheduler)
                                     compared(image.contentHash, image.contentHash, match.accepted, false, match.completed)
-                                    if (match.completed) withContext(Dispatchers.IO) { cache.putComparison(image.contentHash, image.contentHash, match.accepted) }
+                                    if (match.completed) artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_WRITE, dispatcher = Dispatchers.IO) { cache.putComparison(image.contentHash, image.contentHash, match.accepted) }
                                     else {
                                         completed = false
                                         unavailable(reference.source, ArtworkEvidenceFailure.NATIVE_MATCHER_UNAVAILABLE)
                                     }
                                 }
                                 scheduler.consuming(SchedulerPhase.INDEX_WRITE)
-                                withContext(Dispatchers.Default) { index.add(image) }
-                                if (completed) withContext(Dispatchers.IO) { cache.markIndexed(image.contentHash) }
+                                artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.INDEX_BUILD, dispatcher = Dispatchers.Default) { index.add(image) }
+                                if (completed) artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_WRITE, dispatcher = Dispatchers.IO) { cache.markIndexed(image.contentHash) }
                                 scheduler.consuming(SchedulerPhase.CACHE_FLUSH)
-                                withContext(Dispatchers.IO) { cache.flush() }
+                                artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_FLUSH, dispatcher = Dispatchers.IO) { cache.flush() }
                                 scheduler.consuming(SchedulerPhase.ACCEPTED_PAIRS)
-                                val accepted = withContext(Dispatchers.IO) { cache.acceptedPairs() }
+                                val accepted = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_READ, dispatcher = Dispatchers.IO) { cache.acceptedPairs() }
                                 scheduler.consuming(SchedulerPhase.NATIVE_REVALIDATION)
                                 revalidate(accepted.filter { it.first == image.contentHash || it.second == image.contentHash }
-                                    .flatMap { listOf(it.first, it.second) }.toSet())
+                                    .flatMap { listOf(it.first, it.second) }.toSet(), ArtworkSchedulerLane.CONSUMER)
                                 scheduler.consuming(SchedulerPhase.PUBLISH)
-                                emit(Evidence(project(accepted), trace))
+                                artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.PUBLISH) { emit(Evidence(project(accepted), trace, scheduler)) }
                                 if (completed && contentByReference[reference] == image.contentHash) acquisitions?.consumed(reference)
+                                else acquisitions?.incomplete(reference, if (completed) ArtworkCausalReason.BINDING_STALE else ArtworkCausalReason.COMPARISON_INCOMPLETE)
                                 scheduler.completed()
                                 scheduler.consuming(SchedulerPhase.RECEIVE)
                                 yield()
                             }
                             scheduler.consuming(SchedulerPhase.DONE)
-                        } finally { withContext(NonCancellable + Dispatchers.IO) { cache.flush() } }
+                        } finally {
+                            withContext(NonCancellable) {
+                                scheduler.consuming(SchedulerPhase.CACHE_FLUSH)
+                                val flushed = artworkWork(scheduler, ArtworkSchedulerLane.CONSUMER, ArtworkOperation.CACHE_FLUSH,
+                                    dispatcher = Dispatchers.IO) { cache.flush() }
+                                if (!flushed) causal.event(ArtworkCausalStage.OPERATION_COMPLETED, ArtworkCausalReason.UNAVAILABLE, generation,
+                                    operation = ArtworkOperation.CACHE_FLUSH)
+                            }
+                        }
                     }
                 } finally {
                     acquired.cancel()
+                    scheduler.operation(ArtworkSchedulerLane.CONSUMER, ArtworkOperation.PRODUCER_JOIN)
                     fetching.cancelAndJoin()
+                    scheduler.operationCompleted(ArtworkSchedulerLane.CONSUMER)
                 }
             }
             // Preserve cached rejection explanations and late owner attribution after acquisition/publication progress.
@@ -607,21 +933,45 @@ class CanonicalFamilyArtworkCorroborator internal constructor(
             for (content in comparisonOwners.keys) replayComparisons(content)
             eligible.forEach { state(it.canonicalId, ArtworkTraceObservation.of(ArtworkTraceStage.FINISHED,
                 comparisonCount = comparisons[it.canonicalId].orEmpty().size, acceptedCount = acceptances[it.canonicalId].orEmpty().size)) }
+            withContext(NonCancellable) { acquisitions?.detach(generation) }
             scheduler.end(SchedulerStage.FINISHED)
         } catch (error: kotlinx.coroutines.CancellationException) {
+            val active = currentCoroutineContext().isActive
+            terminal = error.artworkCancellationReason() ?: acquisitions?.failureReason ?:
+                if (active) ArtworkCausalReason.WORKER_CANCELLED else ArtworkCausalReason.SCOPE_CANCELLED
+            // Inherited cancellation can finish before the observation reaches its worker join.
+            if (!active) cancellation.report {
+                causal.event(ArtworkCausalStage.WORKER_CANCEL_REQUESTED, terminal, generation, inputRevision = inputRevision)
+            }
+            withContext(NonCancellable) { acquisitions?.detach(generation) }
             scheduler.end(SchedulerStage.CANCELLED)
             eligible.forEach { stage(it.canonicalId, ArtworkTraceStage.CANCELLED) }
             throw error
         } catch (error: Exception) {
+            terminal = ArtworkCausalReason.WORKER_FAILED
+            withContext(NonCancellable) { acquisitions?.detach(generation) }
             scheduler.end(SchedulerStage.FAILED)
             eligible.forEach { stage(it.canonicalId, ArtworkTraceStage.FAILED) }
             throw error
+        } finally {
+            withContext(NonCancellable) { acquisitions?.detach(generation) }
+            causal.event(ArtworkCausalStage.WORKER_TERMINATED, terminal, generation)
+            if (observation == null) causal.event(ArtworkCausalStage.OBSERVATION_ENDED, terminal, generation)
         }
     }.distinctUntilChanged()
 
     private suspend fun currentCopy(key: OwnedCopyKey, summary: OwnedCopySummary,
-        diagnose: Boolean = true, reportFailure: (ArtworkEvidenceFailure) -> Unit = {}): OwnedCopyRuntime? {
-        val copy = (withTimeoutOrNull(20_000) { lookupRuntime(key) } as? OwnedCopyRuntimeResult.Available)?.copy
+        diagnose: Boolean = true, scheduler: ArtworkSchedulerTrace? = null,
+        lane: ArtworkSchedulerLane = ArtworkSchedulerLane.PREPARATION, progress: Int = 0, total: Int = 0,
+        causal: ArtworkCausalTrace? = null, generation: Long = 0,
+        reportFailure: (ArtworkEvidenceFailure) -> Unit = {}): OwnedCopyRuntime? {
+        var returned = false
+        suspend fun lookup() = withTimeoutOrNull(20_000) { lookupRuntime(key).also { returned = true } }
+        val result = if (scheduler == null) lookup() else artworkWork(scheduler, lane, ArtworkOperation.NATIVE_LOOKUP,
+            progress, total) { lookup() }
+        val copy = (result as? OwnedCopyRuntimeResult.Available)?.copy
+        if (!returned && diagnose) causal?.event(ArtworkCausalStage.OPERATION_COMPLETED, ArtworkCausalReason.TIMED_OUT, generation,
+            operation = ArtworkOperation.NATIVE_LOOKUP)
         if (copy == null) {
             if (diagnose) unavailable(summary.source, ArtworkEvidenceFailure.NATIVE_COPY_UNAVAILABLE)
             reportFailure(ArtworkEvidenceFailure.NATIVE_COPY_UNAVAILABLE)

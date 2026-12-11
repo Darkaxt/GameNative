@@ -17,6 +17,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -28,8 +30,15 @@ import org.robolectric.junit.rules.TimeoutRule
 @Config(application = Application::class, manifest = Config.NONE, sdk = [29])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class CachedArtworkFeatureSourceTest {
-    @get:Rule val timeout = TimeoutRule.seconds(30)
-    @get:Rule val temporary = TemporaryFolder()
+    val temporary = TemporaryFolder()
+    @get:Rule val testRules: RuleChain = RuleChain.outerRule(temporary)
+        .around(object : ExternalResource() {
+            override fun before() {
+                // Native runtime setup must not consume the source/cache behavioral deadline.
+                assertTrue(ArtworkFeatureFixtures.artwork().isValid())
+            }
+        })
+        .around(TimeoutRule.seconds(30))
     private var now = 100L
     private val clock = MetadataClock { now }
     private val requests = AtomicInteger()

@@ -55,6 +55,9 @@ import app.gamenative.library.canonical.CanonicalLibraryRepository
 import app.gamenative.library.canonical.CanonicalMutationRepository
 import app.gamenative.library.canonical.CanonicalProjectionClock
 import app.gamenative.library.canonical.CanonicalProjectionReadiness
+import app.gamenative.library.canonical.ArtworkCausalReason
+import app.gamenative.library.canonical.ArtworkObservationCancelled
+import app.gamenative.library.canonical.ArtworkObservationOwner
 import app.gamenative.library.canonical.CanonicalPublicFailure
 import app.gamenative.library.canonical.CanonicalPublicLibraryGate
 import app.gamenative.library.canonical.OwnedCopyOperation
@@ -594,7 +597,7 @@ private class InvalidCanonicalCardList(
 ) : IllegalStateException()
 
 private class CanonicalAssemblyFailure : IllegalStateException()
-private class CanonicalCollectionStopped : CancellationException()
+private class CanonicalCollectionStopped(reason: ArtworkCausalReason = ArtworkCausalReason.OWNER_REPLACED) : ArtworkObservationCancelled(reason)
 private class LibraryStatsRefreshUnavailable : IllegalStateException()
 
 private enum class RefreshStage {
@@ -1099,6 +1102,7 @@ class LibraryViewModel @Inject constructor(
         searchDebounceJob?.cancel()
         val jobsToCancel = synchronized(renderLock) {
             canonicalCollectorEpoch += 1L
+            val canonical = canonicalCollectionJob
             val jobs = listOfNotNull(
                 refreshJob,
                 renderJob,
@@ -1119,9 +1123,10 @@ class LibraryViewModel @Inject constructor(
             canonicalRetryJob = null
             steamPopularityJob = null
             activeRenderToken = null
-            jobs
+            jobs to canonical
         }
-        jobsToCancel.forEach(Job::cancel)
+        jobsToCancel.second?.cancel(CanonicalCollectionStopped(ArtworkCausalReason.VIEWMODEL_CLEARED))
+        jobsToCancel.first.forEach(Job::cancel)
         PluviaApp.events.off<AndroidEvent.LibraryInstallStatusChanged, Unit>(onInstallStatusChanged)
         PluviaApp.events.off<AndroidEvent.PreferredCopyChanged, Unit>(onPreferredCopyChanged)
         PluviaApp.events.off<AndroidEvent.CustomGameImagesFetched, Unit>(onCustomGameImagesFetched)
@@ -1968,15 +1973,15 @@ class LibraryViewModel @Inject constructor(
 
     private fun onFilterApps(request: FilterRenderRequest): Job {
         if (!canonicalPublicLibraryGate.isEnabled()) {
-            stopCanonicalCollection(request.inputRevision)
+            stopCanonicalCollection(request.inputRevision, ArtworkCausalReason.GATE_DISABLED)
             return requestLegacyRender(null, request)
         }
         if (!canonicalProjectionReadiness.isReady.value) {
-            stopCanonicalCollection(request.inputRevision)
+            stopCanonicalCollection(request.inputRevision, ArtworkCausalReason.PROJECTION_NOT_READY)
             return requestLegacyRender(CanonicalPublicFailure.MISSING_PROJECTION_PREREQUISITE, request)
         }
         canonicalUnsupportedFailure(request.state)?.let { failure ->
-            stopCanonicalCollection(request.inputRevision)
+            stopCanonicalCollection(request.inputRevision, ArtworkCausalReason.UNSUPPORTED_CONTEXT)
             return requestLegacyRender(failure, request)
         }
 
@@ -2014,7 +2019,7 @@ class LibraryViewModel @Inject constructor(
                 canonicalCollectionHealthy = false
                 canonicalCollectionFailure = null
                 val job = viewModelScope.launch(
-                    context = canonicalDispatcher,
+                    context = canonicalDispatcher + ArtworkObservationOwner(newEpoch),
                     start = CoroutineStart.LAZY,
                 ) {
                     collectCanonicalCards(newEpoch)
@@ -2148,7 +2153,7 @@ class LibraryViewModel @Inject constructor(
             canonicalCollectionJob = null
             retryToStart = scheduleCanonicalRetryLocked(failedCollectorEpoch)
         }
-        collectorToCancel?.cancel(CanonicalCollectionStopped())
+        collectorToCancel?.cancel(CanonicalCollectionStopped(ArtworkCausalReason.RENDER_FAILED))
         retryToStart?.start()
     }
 
@@ -2182,7 +2187,7 @@ class LibraryViewModel @Inject constructor(
         return retry
     }
 
-    private fun stopCanonicalCollection(expectedInputRevision: Long) {
+    private fun stopCanonicalCollection(expectedInputRevision: Long, reason: ArtworkCausalReason) {
         val collectorToCancel: Job?
         val retryToCancel: Job?
         synchronized(renderLock) {
@@ -2207,7 +2212,7 @@ class LibraryViewModel @Inject constructor(
                 renderJob = null
             }
         }
-        collectorToCancel?.cancel(CanonicalCollectionStopped())
+        collectorToCancel?.cancel(CanonicalCollectionStopped(reason))
         retryToCancel?.cancel()
     }
 

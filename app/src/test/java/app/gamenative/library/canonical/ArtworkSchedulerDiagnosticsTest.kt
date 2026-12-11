@@ -80,6 +80,7 @@ class ArtworkSchedulerDiagnosticsTest {
                     throw AssertionError("Queue-send frontier not reached: producer=${last?.producer}/${last?.producerRank}, " +
                         "consumer=${last?.consumer}/${last?.consumerRank}, enqueued=${last?.enqueued}, dequeued=${last?.dequeued}", error)
                 }
+                val measuredFrontier = requireNotNull(lastScheduler.get())
                 captureClock = 5_000L
                 val events = FeatureDiagnostics.focusedCaptureReport().events
                 assertTargetSchedule(events)
@@ -94,10 +95,12 @@ class ArtworkSchedulerDiagnosticsTest {
                 assertEquals("1", state["dequeued_count"])
                 assertEquals("CAPTURE_SNAPSHOT", state["stage"])
                 assertEquals("5000", state["snapshot_age_ms"])
-                val entry = events.first { it.attributes["operation"] == "ARTWORK_SCHEDULER" &&
-                    it.attributes["producer_phase"] == "QUEUE_SEND" && it.attributes["producer_rank"] == "66" }
-                assertEquals("Export must not relabel the measured phase-entry duration as fresh execution",
-                    entry.attributes["producer_elapsed_ms"], state["producer_elapsed_ms"])
+                // Operation starts can measure this phase again after its initial entry.
+                assertEquals("Export must preserve actual measured execution, not add snapshot age",
+                    measuredFrontier.producerElapsedMs.toString(), state["producer_elapsed_ms"])
+                assertEquals(measuredFrontier.producerOperationElapsedMs.toString(), state["producer_operation_elapsed_ms"])
+                assertEquals("QUEUE_SEND", state["producer_operation"])
+                assertEquals("MATCH", state["consumer_operation"])
                 assertFalse(events.any { it.attributes["public_title"] == "DREDGE" && it.attributes["stage"] == "ORIGINAL_FETCHING" })
                 assertPrivateAndUnrelatedDataAbsent(events)
             } finally { release.countDown(); worker.cancelAndJoin() }
